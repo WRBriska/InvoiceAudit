@@ -1,29 +1,44 @@
-.PHONY: install generate audit eval golden extract-demo extract-eval all clean
+.PHONY: install install-dev test generate audit eval golden extract-demo extract-eval gate all clean
+
+# Override on platforms without a `python3` launcher:  make all PYTHON=python
+PYTHON ?= python3
 
 install:
-	pip install -r requirements.txt
+	$(PYTHON) -m pip install -r requirements.txt
+
+install-dev:
+	$(PYTHON) -m pip install -r requirements-dev.txt
+
+# Unit tests: engine rules, triage, extraction parsing, LLM-failure handling.
+# Offline (mock client); needs no generated data.
+test:
+	$(PYTHON) -m pytest -q
 
 generate:
-	python3 generate_invoices.py
+	$(PYTHON) generate_invoices.py
 
 audit:
-	python3 run_audit.py
+	$(PYTHON) run_audit.py
 
 eval:
-	python3 evaluate.py
+	$(PYTHON) evaluate.py
 
 # Independent oracle: run the real engine against a hand-labeled golden set whose
 # expected dollars are literals (not the engine's own formula). Exits nonzero on drift.
 golden:
-	python3 evaluate_golden.py
+	$(PYTHON) evaluate_golden.py
 
 # Show one invoice go structured -> messy text -> LLM extraction -> audit
 extract-demo:
-	python3 extract.py
+	$(PYTHON) extract.py
 
 # Measure LLM recall of the text extraction front-end
 extract-eval:
-	python3 evaluate_extraction.py
+	$(PYTHON) evaluate_extraction.py
+
+# The CI quality gate, runnable locally. Reads the reports the evals wrote.
+gate:
+	$(PYTHON) check_gate.py
 
 # Full pipeline: synthetic data -> audit -> scorecard -> independent golden check
 all: generate audit eval golden

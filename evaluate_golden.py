@@ -35,7 +35,7 @@ Run:  python evaluate_golden.py     (exit 0 = all golden lines match; nonzero = 
 import json
 import sys
 
-from audit_graph import build_graph
+from audit_graph import run_one
 import pricing
 
 CENT = 0.01  # dollar tolerance for an exact-value assertion (float vs. hand-rounded)
@@ -48,10 +48,8 @@ def load_jsonl(path):
 
 def run_pipeline(rt, invoice):
     """Run the real production graph over one invoice; return confident + deferred maps."""
-    graph = build_graph()
-    out = graph.invoke({"rt": rt, "invoice": invoice, "classified": {},
-                        "audit": {}, "review_queue": [], "summary": ""})
-    confident = {f["line_ref"]: f for f in out["audit"]["findings"]}
+    out = run_one(rt, invoice)
+    confident = {f["line_ref"]: f for f in out["findings"]}
     deferred = {f["line_ref"]: f for f in out["review_queue"]}
     return confident, deferred
 

@@ -15,38 +15,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
 
-      - name: Run full pipeline (generate -> audit -> score)
+      - name: Unit tests
+        # Engine rules, triage, extraction parsing, and LLM-failure handling.
+        # Offline; the Anthropic SDK's network layer is stubbed.
+        run: make test
+
+      - name: Run full pipeline (generate -> audit -> score -> golden oracle)
+        # `make all` ends with the independent oracle: the real engine against
+        # ground truth derived by hand, NOT from the engine's own pricing formula.
+        # It catches shared-formula bugs the circular answer-key eval is blind to
+        # and exits nonzero on any drift.
         run: make all
-
-      - name: Independent oracle (hand-labeled golden set)
-        # Runs the real engine against ground truth derived by hand, NOT from the
-        # engine's own pricing formula. Catches shared-formula bugs the circular
-        # answer-key eval is blind to. Exits nonzero on any drift from ground truth.
-        run: make golden
 
       - name: Measure extraction-front-end recall
         run: make extract-eval
 
-      - name: Enforce audit quality gate
+      - name: Enforce quality gate
         # Runs offline via the deterministic mock client (no API key in CI).
-        # Fails the build if precision/recall regress or any decoy is flagged.
-        run: |
-          python3 - <<'PY'
-          import json, sys
-          r = json.load(open("eval_report.json"))
-          checks = {
-              "confident_precision": (r["confident_precision"], 1.0),
-              "confident_recall":    (r["confident_recall"], 1.0),
-              "false_positives_on_decoys": (r["false_positives_on_decoys"], 0),
-          }
-          ok = True
-          for name, (got, want) in checks.items():
-              cmp = (got >= want) if isinstance(want, float) else (got <= want)
-              print(f"{'PASS' if cmp else 'FAIL'}  {name}: {got} (want {want})")
-              ok = ok and cmp
-          sys.exit(0 if ok else 1)
-          PY
+        # Fails the build if precision/recall/diagnosis regress, any decoy is
+        # flagged, the golden set drifts, or the offline extraction baseline slips.
+        run: make gate

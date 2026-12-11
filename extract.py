@@ -68,12 +68,65 @@ def extract_lines_from_text(text, client=None):
     for raw in text.splitlines():
         if not raw.strip() or "|" in raw:  # header / blank
             continue
-        if not re.match(r"\s*[A-Za-z]\d+\b", raw):  # not a line-item row
+        row = re.match(r"\s*([A-Za-z]\d+)\b", raw)
+        if not row:  # not a line-item row
             continue
-        fields = client.extract_line(raw)
-        if fields.get("ref"):
-            out.append(fields)
+        out.append(_clean_line(client.extract_line(raw), row.group(1).upper(), raw))
     return out
+
+
+def _clean_line(fields, row_ref, raw):
+    """Type-check what the model returned before it reaches the audit engine.
+
+    A model can hand back "1,450" for a weight, "two" for units, or nothing at
+    all. Anything that doesn't parse is DROPPED rather than guessed at: the engine
+    then reports the line as unverifiable and it lands in human review. A row the
+    model returned nothing usable for is kept as a stub for the same reason — the
+    printed charge exists whether or not it was read, so it must not vanish.
+    """
+    fields = fields if isinstance(fields, dict) else {}
+    line = {"ref": row_ref}                       # the ref we matched, not the model's
+    if fields.get("type") in ("linehaul", "accessorial"):
+        line["type"] = fields["type"]
+    amount = _to_number(fields.get("amount"))
+    if amount is not None:
+        line["amount"] = round(amount, 2)
+    if "type" not in line or "amount" not in line:
+        line["extraction_failed"] = True
+        line["raw"] = raw
+        return line
+
+    if line["type"] == "linehaul":
+        cls = fields.get("stated_class")
+        if isinstance(cls, str) and cls.strip():
+            cls = cls.strip().lower().replace(" ", "_")
+            line["stated_class"] = cls if cls.startswith("class_") else f"class_{cls}"
+        weight = _to_number(fields.get("stated_weight_lb"))
+        if weight is not None:
+            line["stated_weight_lb"] = int(weight) if weight == int(weight) else weight
+    else:
+        if isinstance(fields.get("description"), str):
+            line["description"] = fields["description"]
+        units = _to_number(fields.get("units", 1))
+        if units is not None and units == int(units):
+            line["units"] = int(units)
+        else:
+            line["units"] = fields.get("units")   # unparseable -> engine flags it
+    return line
+
+
+def _to_number(v):
+    """Lenient numeric read of a model-returned value ('$1,450.00' -> 1450.0)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if v == v else None
+    if isinstance(v, str):
+        try:
+            return float(v.replace(",", "").replace("$", "").strip())
+        except ValueError:
+            return None
+    return None
 
 
 def build_invoice_from_text(text, context):
@@ -97,11 +150,15 @@ def _demo():
     import pricing
     from audit_graph import run_one
 
-    inv = next(json.loads(l) for l in open("synthetic_invoices.jsonl"))
+    with open("synthetic_invoices.jsonl") as f:
+        inv = json.loads(f.readline())
     rt = pricing.load_rates()
     text = render_invoice_to_text(inv)
+    # invoice_total rides along with the structured context: the engine reconciles
+    # it against the extracted lines, so a line the extractor drops is caught.
     context = {k: inv[k] for k in
-               ("invoice_id", "customer_id", "ship_date", "lane", "origin", "dest", "shipment")}
+               ("invoice_id", "customer_id", "ship_date", "lane", "origin", "dest",
+                "shipment", "invoice_total")}
 
     print("--- rendered messy invoice text (the LLM's input) ---")
     print(text)
@@ -113,7 +170,10 @@ def _demo():
     out = run_one(rt, text_invoice)
     print("\n--- deterministic audit verdict (text path) ---")
     print(" summary:", out["summary"])
+    for f in out["findings"]:
+        print("  -", f["line_ref"], f.get("cause", f["type"]), "|", f["explanation"])
     print(" total overbilled: $%.2f" % out["total_overbilled"])
+    print(" held for review : %d item(s), $%.2f" % (len(out["review_queue"]), out["review_total"]))
 
 
 if __name__ == "__main__":
