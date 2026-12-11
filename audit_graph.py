@@ -12,11 +12,12 @@ State flows as a typed dict. The graph is intentionally linear and legible;
 the value is in WHICH node owns money (only `audit`, and it never calls the LLM).
 """
 
+from functools import lru_cache
 from typing import TypedDict, List, Dict, Any
 from langgraph.graph import StateGraph, START, END
 
 import pricing
-from llm_client import get_client
+from llm_client import get_client, UNCLASSIFIED
 
 CONFIDENCE_FLOOR = 0.6  # below this, a line's classification is not trusted
 
@@ -46,19 +47,30 @@ def node_classify(state: AuditState) -> AuditState:
     llm = get_client()
     inv = state["invoice"]
     conf = {}
-    catalog = set(state["rt"]["accessorials"].keys())
-    for line in inv["lines"]:
-        if line["type"] != "accessorial":
-            conf[line["ref"]] = 1.0
+    catalog = sorted(c for c in state["rt"]["accessorials"] if not c.startswith("_"))
+    for i, line in enumerate(inv["lines"]):
+        line.setdefault("ref", f"#{i + 1}")   # same fallback ref the engine reports
+        if line.get("type") != "accessorial":
+            continue                    # nothing to classify; defaults to trusted
+        ref = line["ref"]
+        # A line that already carries a catalog code needs no language model. This
+        # is what makes "the audit numbers don't depend on the LLM" literally true
+        # for structured input: the model is never asked, so it can't disagree.
+        if line.get("code") in catalog:
+            conf[ref] = 1.0
             continue
-        code, c = llm.normalize_line(line.get("description"), line.get("code"))
+        code, c = llm.normalize_line(line.get("description"), line.get("code"), catalog)
         line["code"] = code            # the normalized code the audit engine will use
-        # A line that maps to NO catalog code isn't ambiguous — it's a confident
-        # phantom (charge with no contractual basis). Don't bury it in review.
-        if code not in catalog:
-            conf[line["ref"]] = 1.0
+        if code == UNCLASSIFIED:
+            # Classification FAILED (API error / unusable reply). Nobody has read
+            # this line, so whatever the engine says about it goes to review.
+            conf[ref] = 0.0
+        elif code not in catalog:
+            # A line that maps to NO catalog code isn't ambiguous — it's a confident
+            # phantom (charge with no contractual basis). Don't bury it in review.
+            conf[ref] = 1.0
         else:
-            conf[line["ref"]] = c
+            conf[ref] = c
     state["classified"] = conf
     return state
 
@@ -91,11 +103,14 @@ def node_triage(state: AuditState) -> AuditState:
 def node_report(state: AuditState) -> AuditState:
     llm = get_client()
     state["summary"] = llm.summarize_findings(
-        state["invoice"]["invoice_id"], state["audit"]["findings"])
+        state["invoice"].get("invoice_id"), state["audit"]["findings"])
     return state
 
 
+@lru_cache(maxsize=1)
 def build_graph():
+    """Compile the pipeline. Cached: the graph is stateless, so one compiled
+    instance serves every invoice in the process."""
     g = StateGraph(AuditState)
     g.add_node("extract", node_extract)
     g.add_node("classify", node_classify)
@@ -112,13 +127,18 @@ def build_graph():
 
 
 def run_one(rt, invoice):
-    graph = build_graph()
-    out = graph.invoke({"rt": rt, "invoice": invoice, "classified": {},
-                        "audit": {}, "review_queue": [], "summary": ""})
+    """Audit one invoice end to end. The single entry point every caller uses
+    (batch runner, golden oracle, demo, tests), so they can't drift apart."""
+    out = build_graph().invoke({"rt": rt, "invoice": invoice, "classified": {},
+                                "audit": {}, "review_queue": [], "summary": ""})
+    review = out["review_queue"]
     return {
-        "invoice_id": invoice["invoice_id"],
+        "invoice_id": invoice.get("invoice_id"),
         "findings": out["audit"]["findings"],
         "total_overbilled": out["audit"]["total_overbilled"],
-        "review_queue": out["review_queue"],
+        "review_queue": review,
+        # dollars a reviewer could still recover — held back, not claimed
+        "review_total": round(sum(f["dollar_impact"] for f in review
+                                  if f["dollar_impact"] > 0), 2),
         "summary": out["summary"],
     }

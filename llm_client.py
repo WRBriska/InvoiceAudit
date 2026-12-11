@@ -18,13 +18,32 @@ Two implementations:
   - MockClient: deterministic, offline. For structured synthetic invoices the code
     is already present, so the mock is a near-passthrough — which is exactly why
     the eval's *numbers* don't depend on the LLM at all.
+
+Failure contract: a client never raises out of these three methods. A model call
+that errors or returns garbage degrades to "nobody has read this line" — an empty
+extraction, or UNCLASSIFIED — which the pipeline routes to human review.
 """
 
 import json
 import os
+import re
+import sys
+from functools import lru_cache
 
 
 CATALOG_HINT = ["LIFTGATE", "RESIDENTIAL", "DETENTION", "REDELIVERY", "INSIDE", "LIMITED"]
+
+# What a client returns when classification itself FAILED (API error, unparseable
+# reply, a code outside the catalog). Distinct from "MISC", which is a decision —
+# "I read this and it matches nothing". MISC is a confident phantom; UNCLASSIFIED
+# is a line nobody has read yet, and must go to a human rather than be asserted.
+UNCLASSIFIED = "UNCLASSIFIED"
+
+DEFAULT_MODEL = "claude-haiku-4-5-20251001"
+MODEL_ENV = "INVOICE_AUDIT_MODEL"   # override the model without touching code
+
+_AMOUNT = r"\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*$"
+_QTY = r"\b(?:x|qty|units?)\s*\.?\s*([0-9]+)\b"
 
 
 class LLMClient:
@@ -32,7 +51,11 @@ class LLMClient:
         """Parse one messy invoice line of text -> structured fields. Language, not math."""
         raise NotImplementedError
 
-    def normalize_line(self, description, raw_code=None):
+    def normalize_line(self, description, raw_code=None, catalog=None):
+        """Map a description to a catalog code -> (code, confidence).
+
+        `catalog` is the list of valid codes (from the rate table); defaults to
+        CATALOG_HINT. Return (UNCLASSIFIED, 0.0) if classification fails."""
         raise NotImplementedError
 
     def summarize_findings(self, invoice_id, findings):
@@ -58,7 +81,6 @@ class MockClient(LLMClient):
         the stated class & weight; for accessorials the description & units). It
         never computes anything — extraction is reading, not arithmetic.
         """
-        import re
         t = (raw_text or "").strip()
         out = {}
 
@@ -67,9 +89,12 @@ class MockClient(LLMClient):
         if m:
             out["ref"] = m.group(1).upper()
 
-        # dollar amount is the trailing $-figure
-        amt = re.findall(r"\$?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*$", t)
-        out["amount"] = round(float(amt[0]), 2) if amt else 0.0
+        # dollar amount is the trailing $-figure, thousands separators included
+        # ("$1,234.56" must not be read as 234.56). No figure -> no amount: the
+        # engine routes the line to review instead of auditing a made-up $0.00.
+        amt = re.search(_AMOUNT, t)
+        if amt:
+            out["amount"] = round(float(amt.group(1).replace(",", "")), 2)
 
         if re.search(r"line\s?haul|linehaul", t, re.I):
             out["type"] = "linehaul"
@@ -81,17 +106,21 @@ class MockClient(LLMClient):
                 out["stated_weight_lb"] = int(wt.group(1).replace(",", ""))
         else:
             out["type"] = "accessorial"
-            qty = re.search(r"(?:x|qty|units?)\s*\.?\s*([0-9]+)", t, re.I)
-            out["units"] = int(qty.group(1)) if qty else 1
-            # description: strip leading ref, trailing qty/amount, and dot leaders
+            # description: strip leading ref, trailing amount, dot leaders, then qty
             desc = re.sub(r"^\s*[A-Za-z]\d+\s+", "", t)
-            desc = re.sub(r"(?:x|qty|units?)\s*\.?\s*[0-9]+.*$", "", desc, flags=re.I)
-            desc = re.sub(r"[.\s]*\$?\s*[0-9]+(?:\.[0-9]{1,2})?\s*$", "", desc)
+            desc = re.sub(r"[.\s]*" + _AMOUNT, "", desc).rstrip(" .")
+            # the quantity token sits at the end of what's left; anchoring it there
+            # keeps a number inside the description ("Dock 4 fee") from being read
+            # as a unit count.
+            qty = re.search(_QTY + r"\s*$", desc, re.I)
+            out["units"] = int(qty.group(1)) if qty else 1
+            if qty:
+                desc = desc[:qty.start()]
             out["description"] = desc.strip(" .")
         return out
 
-    def normalize_line(self, description, raw_code=None):
-        if raw_code in CATALOG_HINT:
+    def normalize_line(self, description, raw_code=None, catalog=None):
+        if raw_code in (catalog or CATALOG_HINT):
             return raw_code, 0.99
         d = (description or "").lower()
         for alias, code in self._ALIASES.items():
@@ -109,10 +138,25 @@ class MockClient(LLMClient):
 class AnthropicClient(LLMClient):
     """Real calls. Requires ANTHROPIC_API_KEY. Math still never goes through here."""
 
-    def __init__(self, model="claude-haiku-4-5-20251001"):
-        from anthropic import Anthropic
-        self.client = Anthropic()  # reads ANTHROPIC_API_KEY
-        self.model = model
+    def __init__(self, model=None):
+        import anthropic
+        self._api_error = anthropic.APIError
+        self.client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
+        self.model = model or os.environ.get(MODEL_ENV) or DEFAULT_MODEL
+
+    def _ask_json(self, prompt, max_tokens):
+        """One prompt -> parsed JSON object, or None on ANY failure (an API error
+        that outlived the SDK's own retries, a refusal, a non-JSON reply). Callers
+        turn None into a review item; one bad line must never abort a batch audit."""
+        try:
+            msg = self.client.messages.create(
+                model=self.model, max_tokens=max_tokens,
+                messages=[{"role": "user", "content": prompt}])
+            text = "".join(b.text for b in msg.content if b.type == "text")
+            data = json.loads(text[text.find("{"): text.rfind("}") + 1])
+            return data if isinstance(data, dict) else None
+        except (self._api_error, ValueError):
+            return None
 
     def extract_line(self, raw_text):
         prompt = (
@@ -124,48 +168,52 @@ class AnthropicClient(LLMClient):
             "Do not compute or alter the amount — copy it. No prose.\n"
             f'Line: "{raw_text}"'
         )
-        msg = self.client.messages.create(
-            model=self.model, max_tokens=120,
-            messages=[{"role": "user", "content": prompt}])
-        try:
-            text = "".join(b.text for b in msg.content if b.type == "text")
-            data = json.loads(text[text.find("{"): text.rfind("}") + 1])
-            if "amount" in data:
-                data["amount"] = round(float(data["amount"]), 2)
-            return data
-        except Exception:
-            return {}  # extraction failure surfaces as a missing line, measured by the harness
+        # failure -> {}: extract.py keeps the row as a stub so the charge still
+        # reaches human review, and the harness scores it as an unrecovered line.
+        return self._ask_json(prompt, max_tokens=120) or {}
 
-    def normalize_line(self, description, raw_code=None):
+    def normalize_line(self, description, raw_code=None, catalog=None):
+        codes = list(catalog or CATALOG_HINT)
         prompt = (
             "Map this freight invoice line description to exactly one code from "
-            f"{CATALOG_HINT} or MISC if none fit. Reply as JSON "
+            f"{codes} or MISC if none fit. Reply as JSON "
             '{"code": "...", "confidence": 0.0-1.0}. No prose.\n'
             f'Description: "{description}"'
         )
-        msg = self.client.messages.create(
-            model=self.model, max_tokens=60,
-            messages=[{"role": "user", "content": prompt}])
+        data = self._ask_json(prompt, max_tokens=60)
         try:
-            text = "".join(b.text for b in msg.content if b.type == "text")
-            data = json.loads(text[text.find("{"): text.rfind("}") + 1])
-            return data.get("code", raw_code or "MISC"), float(data.get("confidence", 0.5))
-        except Exception:
-            return raw_code or "MISC", 0.3  # parse failure -> low confidence -> triage
+            code, conf = data["code"], float(data.get("confidence", 0.5))
+        except (TypeError, KeyError, ValueError):
+            return UNCLASSIFIED, 0.0
+        if code not in codes and code != "MISC":
+            return UNCLASSIFIED, 0.0   # an invented code is a failure, not a phantom
+        return code, conf
 
     def summarize_findings(self, invoice_id, findings):
-        msg = self.client.messages.create(
-            model=self.model, max_tokens=200,
-            messages=[{"role": "user", "content":
-                "Write one concise sentence summarizing these freight-audit findings "
-                f"for {invoice_id}. Do not invent numbers.\n{json.dumps(findings)}"}])
-        return "".join(b.text for b in msg.content if b.type == "text").strip()
+        try:
+            msg = self.client.messages.create(
+                model=self.model, max_tokens=200,
+                messages=[{"role": "user", "content":
+                    "Write one concise sentence summarizing these freight-audit findings "
+                    f"for {invoice_id}. Do not invent numbers.\n{json.dumps(findings)}"}])
+            text = "".join(b.text for b in msg.content if b.type == "text").strip()
+        except self._api_error:
+            text = ""
+        # The summary is cosmetic; the findings are the product. Fall back to the
+        # deterministic sentence rather than fail an audit that already succeeded.
+        return text or MockClient().summarize_findings(invoice_id, findings)
 
 
+@lru_cache(maxsize=1)
 def get_client():
+    """The active client, built once per process (not once per invoice)."""
     if os.environ.get("ANTHROPIC_API_KEY"):
         try:
             return AnthropicClient()
-        except Exception:
-            pass
+        except Exception as e:
+            # Say so: silently scoring the regex mock while the operator believes a
+            # real model is running would make every extraction number a lie.
+            print(f"warning: ANTHROPIC_API_KEY is set but the Anthropic client failed "
+                  f"to start ({type(e).__name__}: {e}); falling back to MockClient.",
+                  file=sys.stderr)
     return MockClient()

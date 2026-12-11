@@ -46,7 +46,8 @@ def _truth_fields(line):
 
 def evaluate_extraction(invoices_path="synthetic_invoices.jsonl", limit=None):
     client = get_client()
-    invoices = [json.loads(l) for l in open(invoices_path)]
+    with open(invoices_path) as f:
+        invoices = [json.loads(l) for l in f if l.strip()]
     if limit:
         invoices = invoices[:limit]
 
@@ -61,7 +62,8 @@ def evaluate_extraction(invoices_path="synthetic_invoices.jsonl", limit=None):
             total_lines += 1
             truth = _truth_fields(line)
             g = got.get(line["ref"])
-            if not g:
+            # a stub kept only so the charge reaches review is NOT a recovered line
+            if not g or g.get("extraction_failed"):
                 for fld in FIELDS_BY_TYPE[line["type"]]:
                     field_total[fld] += 1
                 continue

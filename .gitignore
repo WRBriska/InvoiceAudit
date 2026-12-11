@@ -1,8 +1,13 @@
 __pycache__/
 *.pyc
+.pytest_cache/
+.venv/
+venv/
 # generated artifacts (reproducible via `make all` / `make extract-eval`)
 synthetic_invoices.jsonl
 answer_keys.jsonl
 audits.jsonl
 eval_report.json
 extraction_report.json
+golden_report.json
+findings.csv

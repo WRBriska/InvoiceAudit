@@ -15,6 +15,11 @@ the README. Three things it does that a naive scorer doesn't:
   3. Reports DOLLAR-RECOVERY accuracy — in freight audit, dollars are the metric
      that matters, not line counts.
 
+  4. Scores the DIAGNOSIS, not just the detection. Catching that a line is $40
+     over is half the job; the dispute needs to say WHY (wrong weight break vs.
+     missed discount vs. stale fuel week). "Diagnosis accuracy" is the share of
+     confidently-caught errors whose reported cause matches the planted type.
+
 Matching is line-level. A planted discrepancy on line L is a true positive iff
 the audit reports a confident finding on L; a review-queue entry on L is scored
 separately as "deferred".
@@ -25,7 +30,15 @@ from collections import defaultdict
 
 
 def load(path):
-    return {json.loads(l)["invoice_id"]: json.loads(l) for l in open(path)}
+    with open(path) as f:
+        rows = [json.loads(l) for l in f if l.strip()]
+    return {r["invoice_id"]: r for r in rows}
+
+
+def reported_cause(finding):
+    """The label the engine put on a finding: the diagnosed root cause for a
+    linehaul variance, the finding type itself for everything else."""
+    return finding.get("cause") or finding["type"]
 
 
 def evaluate(keys_path="answer_keys.jsonl", audits_path="audits.jsonl"):
@@ -33,15 +46,18 @@ def evaluate(keys_path="answer_keys.jsonl", audits_path="audits.jsonl"):
     auds = load(audits_path)
 
     tp = fp = fn = deferred = 0
-    decoy_fp = 0
-    per_type = defaultdict(lambda: {"planted": 0, "caught": 0, "deferred": 0, "missed": 0})
+    decoy_fp = diagnosed = 0
+    misdiagnoses = []
+    per_type = defaultdict(lambda: {"planted": 0, "caught": 0, "diagnosed": 0,
+                                    "deferred": 0, "missed": 0})
     dollars_planted = 0.0
     dollars_caught = 0.0
 
     for iid, k in keys.items():
         truth = {d["line_ref"]: d for d in k["discrepancies"]}
         decoys = {d["line_ref"] for d in k["decoys"]}
-        a = auds[iid]
+        # an invoice the auditor never produced a record for is all misses
+        a = auds.get(iid, {"findings": [], "review_queue": []})
         confident = {f["line_ref"]: f for f in a["findings"]}
         review = {f["line_ref"]: f for f in a.get("review_queue", [])}
 
@@ -52,6 +68,13 @@ def evaluate(keys_path="answer_keys.jsonl", audits_path="audits.jsonl"):
                 tp += 1
                 per_type[d["type"]]["caught"] += 1
                 dollars_caught += min(confident[ref]["dollar_impact"], d["dollar_impact"])
+                got = reported_cause(confident[ref])
+                if got == d["type"]:
+                    diagnosed += 1
+                    per_type[d["type"]]["diagnosed"] += 1
+                else:
+                    misdiagnoses.append({"invoice_id": iid, "line_ref": ref,
+                                         "planted": d["type"], "reported": got})
             elif ref in review:
                 deferred += 1
                 per_type[d["type"]]["deferred"] += 1
@@ -70,6 +93,7 @@ def evaluate(keys_path="answer_keys.jsonl", audits_path="audits.jsonl"):
     recall_incl_deferred = (tp + deferred) / (tp + fn + deferred) if (tp + fn + deferred) else 0.0
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
     dollar_acc = dollars_caught / dollars_planted if dollars_planted else 0.0
+    diagnosis_acc = diagnosed / tp if tp else 0.0
 
     report = {
         "confident_precision": round(precision, 3),
@@ -82,6 +106,9 @@ def evaluate(keys_path="answer_keys.jsonl", audits_path="audits.jsonl"):
         "dollars_planted": round(dollars_planted, 2),
         "dollars_recovered": round(dollars_caught, 2),
         "dollar_recovery_accuracy": round(dollar_acc, 3),
+        "diagnosis_accuracy": round(diagnosis_acc, 3),
+        "correctly_diagnosed": diagnosed,
+        "misdiagnoses": misdiagnoses,
         "per_type": {t: dict(v) for t, v in sorted(per_type.items())},
     }
     return report
@@ -98,16 +125,21 @@ def print_report(r):
     print(f"  F1                         {r['f1']:.3f}")
     print(f"  Dollar-recovery accuracy   {r['dollar_recovery_accuracy']:.3f}  "
           f"(${r['dollars_recovered']:.0f} / ${r['dollars_planted']:.0f})")
+    print(f"  Diagnosis accuracy         {r['diagnosis_accuracy']:.3f}  "
+          f"({r['correctly_diagnosed']} / {r['true_positives']} caught errors, right cause)")
     print("-" * W)
     print(f"  TP={r['true_positives']}  FP={r['false_positives']}  "
           f"FN={r['false_negatives']}  deferred={r['deferred_to_review']}")
     print(f"  False positives on decoy (valid-but-unusual) lines: "
           f"{r['false_positives_on_decoys']}")
     print("-" * W)
-    print(f"  {'error type':28s} {'plant':>5} {'caught':>6} {'defer':>5} {'miss':>5}")
+    print(f"  {'error type':28s} {'plant':>5} {'caught':>6} {'cause':>5} {'defer':>5} {'miss':>5}")
     for t, v in r["per_type"].items():
-        print(f"  {t:28s} {v['planted']:>5} {v['caught']:>6} "
+        print(f"  {t:28s} {v['planted']:>5} {v['caught']:>6} {v['diagnosed']:>5} "
               f"{v['deferred']:>5} {v['missed']:>5}")
+    for m in r["misdiagnoses"]:
+        print(f"  misdiagnosed  {m['invoice_id']} {m['line_ref']}: planted "
+              f"{m['planted']}, reported {m['reported']}")
     print("=" * W)
 
 
