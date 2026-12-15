@@ -4,16 +4,22 @@ run_audit.py — audit every invoice through the LangGraph pipeline.
     python run_audit.py                                   # the synthetic eval set
     python run_audit.py --invoices mine.jsonl --out mine_audits.jsonl
     python run_audit.py --csv findings.csv                # + a flat claims worksheet
+    python run_audit.py --strict                          # exit 1 if any record failed
 
 Writes one audit record per invoice (JSONL), prints a batch summary, and can also
 export every finding as one CSV row, which is the shape a dispute desk actually
 works from. The `status` column tells the rows apart: `claim` (confident
 overbilling), `review` (held for a human), `info` (a confident undercharge).
+
+One bad record never costs the batch. A line that isn't valid JSON, isn't an
+object, or trips an error nobody anticipated becomes an `audit_error` item in the
+review queue — visible in the summary and the CSV — and the run carries on.
 """
 
 import argparse
 import csv
 import json
+import sys
 from collections import defaultdict
 
 import pricing
@@ -23,17 +29,60 @@ CSV_FIELDS = ["invoice_id", "customer_id", "line_ref", "status", "type", "cause"
               "charged", "expected", "dollar_impact", "explanation"]
 
 
+def _label(value):
+    """An id exactly as it arrived if it is a plain string or integer, else its
+    text. Ids are only echoed and grouped on, so they must be printable, hashable
+    and safe to write back out as JSON whatever the input held."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return str(value)
+
+
+def _error_record(lineno, inv, why):
+    """A record that could not be audited at all. It joins the review queue like
+    anything else the system couldn't judge, so it is counted and exported rather
+    than living only in a traceback."""
+    inv = inv if isinstance(inv, dict) else {}
+    invoice_id = _label(inv.get("invoice_id"))
+    item = {"line_ref": pricing.INVOICE_REF, "type": "audit_error", "charged": None,
+            "expected": None, "dollar_impact": 0.0, "confidence": "low",
+            "explanation": f"Input record {lineno} was not audited: {why}."}
+    return {"invoice_id": invoice_id if invoice_id is not None else f"(input line {lineno})",
+            "customer_id": _label(inv.get("customer_id")),
+            "findings": [], "total_overbilled": 0.0,
+            "review_queue": [item], "review_total": 0.0,
+            "summary": f"Not audited: {why}.", "error": why}
+
+
+def audit_record(rt, text, lineno=0):
+    """Audit one JSONL line. Always returns a record; never raises."""
+    inv = None
+    try:
+        inv = json.loads(text)
+        if not isinstance(inv, dict):
+            return _error_record(lineno, None, "it is not a JSON object")
+        rec = run_one(rt, inv)
+        rec["invoice_id"] = _label(rec.get("invoice_id"))
+        rec["customer_id"] = _label(inv.get("customer_id"))
+        return rec
+    except json.JSONDecodeError as e:
+        return _error_record(lineno, None, f"it is not valid JSON ({e.msg}, column {e.colno})")
+    except Exception as e:   # noqa: BLE001 - the backstop: no single record may end the run
+        return _error_record(lineno, inv, f"an unexpected {type(e).__name__} was raised ({e})")
+
+
 def audit_file(invoices_path, out_path, rates_path="rate_table.json"):
     """Audit every invoice in a JSONL file. Returns the list of audit records."""
     rt = pricing.load_rates(rates_path)
     records = []
-    with open(invoices_path) as fin, open(out_path, "w") as fout:
-        for line in fin:
+    with open(invoices_path, encoding="utf-8") as fin, \
+            open(out_path, "w", encoding="utf-8") as fout:
+        for lineno, line in enumerate(fin, 1):
             if not line.strip():
                 continue
-            inv = json.loads(line)
-            rec = run_one(rt, inv)
-            rec["customer_id"] = inv.get("customer_id")
+            rec = audit_record(rt, line, lineno)
             fout.write(json.dumps(rec) + "\n")
             records.append(rec)
     return records
@@ -54,8 +103,10 @@ def summarize(records):
             by_customer[rec.get("customer_id")] += f["dollar_impact"]
         for f in rec["review_queue"]:
             review_by_type[f["type"]] += 1
+    errors = sum(1 for r in records if r.get("error"))
     return {
-        "invoices": len(records),
+        "invoices": len(records) - errors,
+        "errors": errors,
         "invoices_flagged": sum(1 for r in records if r["total_overbilled"] > 0),
         "total_overbilled": round(sum(r["total_overbilled"] for r in records), 2),
         "review_items": sum(len(r["review_queue"]) for r in records),
@@ -69,31 +120,44 @@ def summarize(records):
 
 
 def print_summary(s):
-    W = 64
+    labels = [*s["by_type"], *s["review_by_type"], *(str(c) for c in s["by_customer"])]
+    L = max([30] + [len(x) for x in labels])      # a compound cause can be a long label
+    W = L + 34
     print("=" * W)
     print("AUDIT SUMMARY")
     print("=" * W)
     print(f"  invoices audited         {s['invoices']}")
+    if s["errors"]:
+        print(f"  could NOT be audited     {s['errors']} record(s) - see audit_error in the review queue")
     print(f"  invoices with a claim    {s['invoices_flagged']}")
     print(f"  confident overbilling    ${s['total_overbilled']:,.2f}")
     print(f"  held for human review    {s['review_items']} item(s), "
           f"up to ${s['review_total']:,.2f}")
     if s["by_type"]:
         print("-" * W)
-        print(f"  {'confident claims by cause':30s} {'count':>5} {'dollars':>12}")
+        print(f"  {'confident claims by cause':{L}s} {'count':>5} {'dollars':>12}")
         for t, v in s["by_type"].items():
-            print(f"  {t:30s} {v['count']:>5} {v['dollars']:>12,.2f}")
+            print(f"  {t:{L}s} {v['count']:>5} {v['dollars']:>12,.2f}")
     if s["by_customer"]:
         print("-" * W)
-        print(f"  {'confident claims by customer':30s} {'dollars':>18}")
+        print(f"  {'confident claims by customer':{L}s} {'dollars':>18}")
         for c, d in s["by_customer"].items():
-            print(f"  {str(c):30s} {d:>18,.2f}")
+            print(f"  {str(c):{L}s} {d:>18,.2f}")
     if s["review_by_type"]:
         print("-" * W)
-        print(f"  {'review queue by type':30s} {'count':>5}")
+        print(f"  {'review queue by type':{L}s} {'count':>5}")
         for t, n in s["review_by_type"].items():
-            print(f"  {t:30s} {n:>5}")
+            print(f"  {t:{L}s} {n:>5}")
     print("=" * W)
+
+
+def _cell(value):
+    """A CSV cell that a spreadsheet will show, not run. Invoice ids and line refs
+    are the carrier's text, and this file is made to be opened in a spreadsheet,
+    where text starting with = + - or @ is a formula. Numbers are left alone."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
 
 
 def write_csv(records, path):
@@ -107,9 +171,10 @@ def write_csv(records, path):
                 for item in items:
                     # a confident undercharge is information, not money to claim back
                     status = "info" if queue == "claim" and item["dollar_impact"] <= 0 else queue
-                    w.writerow({**item, "invoice_id": rec["invoice_id"],
-                                "customer_id": rec.get("customer_id"), "status": status,
-                                "cause": item.get("cause", "")})
+                    row = {**item, "invoice_id": rec["invoice_id"],
+                           "customer_id": rec.get("customer_id"), "status": status,
+                           "cause": item.get("cause", "")}
+                    w.writerow({k: _cell(v) for k, v in row.items()})
                     n += 1
     return n
 
@@ -123,15 +188,32 @@ def main(argv=None):
     ap.add_argument("--csv", metavar="PATH",
                     help="also export every finding as a flat CSV worksheet")
     ap.add_argument("--quiet", action="store_true", help="skip the printed summary")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 1 if any input record could not be audited")
     args = ap.parse_args(argv)
 
-    records = audit_file(args.invoices, args.out, args.rates)
-    print(f"audited {len(records)} invoices -> {args.out}")
+    try:
+        records = audit_file(args.invoices, args.out, args.rates)
+    except pricing.RateTableError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"error: cannot open {e.filename}: {e.strerror}", file=sys.stderr)
+        return 2
+
+    summary = summarize(records)
+    print(f"audited {summary['invoices']} invoices -> {args.out}")
     if args.csv:
         print(f"wrote {write_csv(records, args.csv)} findings -> {args.csv}")
     if not args.quiet:
-        print_summary(summarize(records))
+        print_summary(summary)
+    if summary["errors"]:
+        print(f"warning: {summary['errors']} input record(s) could not be audited",
+              file=sys.stderr)
+        if args.strict:
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

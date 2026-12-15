@@ -14,6 +14,7 @@ import json
 import sys
 
 # report file -> [(metric, comparison, threshold)]
+# ">= 1.0" means every one: the scorers never round a ratio UP to 1.0 (evaluate.share).
 GATES = {
     "eval_report.json": [
         ("confident_precision", ">=", 1.0),
@@ -33,17 +34,22 @@ MOCK_EXTRACTION_GATES = [
 
 def _load(path):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return None
+
+
+def passes(got, op, want):
+    """One threshold. A metric the report doesn't carry is not a pass."""
+    return got is not None and (got >= want if op == ">=" else got <= want)
 
 
 def _check(report_name, report, gates):
     ok = True
     for metric, op, want in gates:
         got = report.get(metric)
-        passed = got is not None and (got >= want if op == ">=" else got <= want)
+        passed = passes(got, op, want)
         print(f"{'PASS' if passed else 'FAIL'}  {report_name}: {metric} = {got} (want {op} {want})")
         ok = ok and passed
     return ok

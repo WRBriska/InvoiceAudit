@@ -1,4 +1,4 @@
-.PHONY: install install-dev test generate audit eval golden extract-demo extract-eval gate all clean
+.PHONY: install install-dev test generate audit eval golden extract-demo extract-eval gate faults all clean
 
 # Override on platforms without a `python3` launcher:  make all PYTHON=python
 PYTHON ?= python3
@@ -17,8 +17,10 @@ test:
 generate:
 	$(PYTHON) generate_invoices.py
 
+# --strict: a record that could not be audited fails the run instead of scoring
+# as an invoice with nothing wrong.
 audit:
-	$(PYTHON) run_audit.py
+	$(PYTHON) run_audit.py --strict
 
 eval:
 	$(PYTHON) evaluate.py
@@ -39,6 +41,12 @@ extract-eval:
 # The CI quality gate, runnable locally. Reads the reports the evals wrote.
 gate:
 	$(PYTHON) check_gate.py
+
+# Plant deliberate bugs in a scratch copy and report which net notices each one:
+# the unit tests, the golden oracle, or the synthetic scorecard. Several minutes;
+# offline. Not part of `make all`.
+faults:
+	$(PYTHON) fault_injection.py
 
 # Full pipeline: synthetic data -> audit -> scorecard -> independent golden check
 all: generate audit eval golden
