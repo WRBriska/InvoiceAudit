@@ -19,10 +19,19 @@ As everywhere in this repo: the model reads, Python computes. extract_line()
 copies the stated dollar amount verbatim — it never recomputes a charge.
 """
 
+import math
 import random
 import re
 
 from llm_client import get_client
+
+_REF = re.compile(r"\s*([A-Za-z]\d+)\b")
+# A row that ends in an unmistakable money figure — "$12", "$1,234.56", "12.00".
+# Deliberately strict (a "$" or two decimals) so a header ending in a date isn't one.
+_MONEY_END = re.compile(r"(?:\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)|([0-9][0-9,]*\.[0-9]{2}))\s*$")
+# Rows that restate money without being a charge.
+_TOTAL_ROW = re.compile(r"\W*(?:sub\s*-?\s*total|grand\s+total|invoice\s+total|total|"
+                        r"amount\s+due|balance\s+due|net\s+due)\b", re.I)
 
 
 def render_invoice_to_text(inv, seed=None):
@@ -62,17 +71,34 @@ def extract_lines_from_text(text, client=None):
 
     Returns a list of structured line dicts in the same shape the audit engine
     consumes. The header line is skipped (shipment context comes structured).
+
+    Nothing that looks like a charge is dropped. A row with a line reference goes
+    to the model. A row WITHOUT one that still ends in a dollar amount is kept as
+    an unread stub: it reaches human review with its amount, and is never judged —
+    a row we can't even identify as a line item is no basis for a claim.
     """
     client = client or get_client()
     out = []
-    for raw in text.splitlines():
-        if not raw.strip() or "|" in raw:  # header / blank
+    for n, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip():
             continue
-        row = re.match(r"\s*([A-Za-z]\d+)\b", raw)
-        if not row:  # not a line-item row
-            continue
-        out.append(_clean_line(client.extract_line(raw), row.group(1).upper(), raw))
+        row, money = _REF.match(raw), _MONEY_END.search(raw)
+        if row and (money or "|" not in raw):
+            out.append(_clean_line(client.extract_line(raw), row.group(1).upper(), raw))
+        elif money and not _TOTAL_ROW.match(raw):
+            out.append(_unread_row(f"ROW{n}", raw, money))
+        # anything else is a header, a note or a total line
     return out
+
+
+def _unread_row(ref, raw, money):
+    """A printed row that ends in an amount but carries no line reference we
+    recognize. The amount is copied so the invoice total still reconciles."""
+    figure = money.group(1) or money.group(2)
+    return {"ref": ref, "amount": round(float(figure.replace(",", "")), 2),
+            "extraction_failed": True, "raw": raw,
+            "unread_reason": ("this printed row has no line reference and was not "
+                              f"extracted: {raw.strip()!r}")}
 
 
 def _clean_line(fields, row_ref, raw):
@@ -94,10 +120,15 @@ def _clean_line(fields, row_ref, raw):
     if "type" not in line or "amount" not in line:
         line["extraction_failed"] = True
         line["raw"] = raw
+        # the engine quotes this verbatim, so the reviewer sees the row itself
+        line["unread_reason"] = ("the extractor returned no usable charge type or "
+                                 f"amount for this row: {raw.strip()!r}")
         return line
 
     if line["type"] == "linehaul":
         cls = fields.get("stated_class")
+        if _to_number(cls) is not None and not isinstance(cls, str):
+            cls = f"{cls:g}"                      # a bare 85 or 77.5 is still a class
         if isinstance(cls, str) and cls.strip():
             cls = cls.strip().lower().replace(" ", "_")
             line["stated_class"] = cls if cls.startswith("class_") else f"class_{cls}"
@@ -116,17 +147,18 @@ def _clean_line(fields, row_ref, raw):
 
 
 def _to_number(v):
-    """Lenient numeric read of a model-returned value ('$1,450.00' -> 1450.0)."""
-    if isinstance(v, bool):
+    """Lenient numeric read of a model-returned value ('$1,450.00' -> 1450.0).
+
+    Only a real, finite quantity counts. "nan" and "inf" parse as floats in
+    Python, and a JSON reply may carry NaN or Infinity outright; neither is a
+    weight or a unit count, and both would otherwise blow up downstream."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
         return None
-    if isinstance(v, (int, float)):
-        return float(v) if v == v else None
-    if isinstance(v, str):
-        try:
-            return float(v.replace(",", "").replace("$", "").strip())
-        except ValueError:
-            return None
-    return None
+    try:
+        n = float(v.replace(",", "").replace("$", "").strip()) if isinstance(v, str) else float(v)
+    except (ValueError, OverflowError):
+        return None
+    return n if math.isfinite(n) else None
 
 
 def build_invoice_from_text(text, context):
@@ -150,7 +182,7 @@ def _demo():
     import pricing
     from audit_graph import run_one
 
-    with open("synthetic_invoices.jsonl") as f:
+    with open("synthetic_invoices.jsonl", encoding="utf-8") as f:
         inv = json.loads(f.readline())
     rt = pricing.load_rates()
     text = render_invoice_to_text(inv)

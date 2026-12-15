@@ -35,8 +35,9 @@ CATALOG_HINT = ["LIFTGATE", "RESIDENTIAL", "DETENTION", "REDELIVERY", "INSIDE", 
 
 # What a client returns when classification itself FAILED (API error, unparseable
 # reply, a code outside the catalog). Distinct from "MISC", which is a decision —
-# "I read this and it matches nothing". MISC is a confident phantom; UNCLASSIFIED
-# is a line nobody has read yet, and must go to a human rather than be asserted.
+# "I read this and it matches nothing" — and carries the model's confidence in
+# that decision like any other. MISC becomes a phantom-charge finding;
+# UNCLASSIFIED is a line nobody has read yet, and always goes to a human.
 UNCLASSIFIED = "UNCLASSIFIED"
 
 DEFAULT_MODEL = "claude-haiku-4-5-20251001"
@@ -126,12 +127,17 @@ class MockClient(LLMClient):
         for alias, code in self._ALIASES.items():
             if alias in d:
                 return code, 0.9
-        return raw_code or "MISC", 0.4  # low confidence -> triage will catch it
+        # Read it, and it matches nothing: a decision, made as firmly as a match.
+        # (The pipeline holds a phantom for review when the model is NOT sure.)
+        return raw_code or "MISC", 0.9
 
     def summarize_findings(self, invoice_id, findings):
         if not findings:
             return "No discrepancies found; invoice reconciles to contract."
-        parts = [f"{f['type']} on {f['line_ref']} (+${f['dollar_impact']:.2f})" for f in findings]
+        # signed, so an informational undercharge reads "-$26.16", not "+$-26.16"
+        parts = [f"{f['type']} on {f['line_ref']} "
+                 f"({'-' if f['dollar_impact'] < 0 else '+'}${abs(f['dollar_impact']):.2f})"
+                 for f in findings]
         return "Flagged: " + "; ".join(parts) + "."
 
 
@@ -174,19 +180,36 @@ class AnthropicClient(LLMClient):
 
     def normalize_line(self, description, raw_code=None, catalog=None):
         codes = list(catalog or CATALOG_HINT)
+        if not (description or raw_code):
+            return UNCLASSIFIED, 0.0   # nothing was given to read
+        # The same wording is the same charge: ask once per batch, not once per
+        # line. Besides the calls it saves, it makes a batch self-consistent — one
+        # description can't be classified two ways on two invoices.
+        memo = self.__dict__.setdefault("_classified", {})
+        key = (description, raw_code, tuple(codes))
+        if key in memo:
+            return memo[key]
+        # Everything the line says about itself. A carrier's own code that isn't in
+        # the catalog ("LFTGATE") is still evidence of what the charge is, so it is
+        # shown to the model rather than dropped.
+        said = [f'Description: "{description}"'] if description else []
+        if raw_code:
+            said.append(f'Carrier code: "{raw_code}"')
         prompt = (
             "Map this freight invoice line description to exactly one code from "
             f"{codes} or MISC if none fit. Reply as JSON "
-            '{"code": "...", "confidence": 0.0-1.0}. No prose.\n'
-            f'Description: "{description}"'
+            '{"code": "...", "confidence": 0.0-1.0}. No prose.\n' + "\n".join(said)
         )
         data = self._ask_json(prompt, max_tokens=60)
         try:
             code, conf = data["code"], float(data.get("confidence", 0.5))
         except (TypeError, KeyError, ValueError):
             return UNCLASSIFIED, 0.0
+        if not 0.0 <= conf <= 1.0:
+            return UNCLASSIFIED, 0.0   # NaN or off-scale: no usable confidence
         if code not in codes and code != "MISC":
             return UNCLASSIFIED, 0.0   # an invented code is a failure, not a phantom
+        memo[key] = (code, conf)       # failures are not remembered; the next line retries
         return code, conf
 
     def summarize_findings(self, invoice_id, findings):

@@ -25,6 +25,7 @@ A line is "fully correct" iff every field applicable to its type matches.
 import json
 from collections import defaultdict
 
+from evaluate import share
 from extract import render_invoice_to_text, extract_lines_from_text
 from llm_client import get_client
 
@@ -46,7 +47,7 @@ def _truth_fields(line):
 
 def evaluate_extraction(invoices_path="synthetic_invoices.jsonl", limit=None):
     client = get_client()
-    with open(invoices_path) as f:
+    with open(invoices_path, encoding="utf-8") as f:
         invoices = [json.loads(l) for l in f if l.strip()]
     if limit:
         invoices = invoices[:limit]
@@ -82,12 +83,9 @@ def evaluate_extraction(invoices_path="synthetic_invoices.jsonl", limit=None):
         "client": type(client).__name__,
         "invoices": len(invoices),
         "lines": total_lines,
-        "line_recall": round(recovered / total_lines, 3) if total_lines else 0.0,
-        "line_full_accuracy": round(fully_correct / total_lines, 3) if total_lines else 0.0,
-        "field_accuracy": {
-            f: round(field_correct[f] / field_total[f], 3)
-            for f in sorted(field_total) if field_total[f]
-        },
+        "line_recall": share(recovered, total_lines),
+        "line_full_accuracy": share(fully_correct, total_lines),
+        "field_accuracy": {f: share(field_correct[f], field_total[f]) for f in sorted(field_total)},
     }
     return report
 
@@ -110,5 +108,5 @@ def print_report(r):
 if __name__ == "__main__":
     r = evaluate_extraction()
     print_report(r)
-    with open("extraction_report.json", "w") as f:
+    with open("extraction_report.json", "w", encoding="utf-8") as f:
         json.dump(r, f, indent=2)

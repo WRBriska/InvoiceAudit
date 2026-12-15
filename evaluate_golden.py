@@ -28,6 +28,18 @@ What each golden case pins
     though the engine emits no `expected` for them: GOLD-008 (minimum-charge floor)
     and the clean linehauls would draw a phantom over/under-charge finding the moment
     a shared formula bug shifted the engine's number off the hand-derived charge.
+  * WHAT was found, where the case is about that and not only about how much: the
+    finding's `type` (a waived charge is not a phantom charge, though both expect
+    $0.00) and, for a linehaul variance, its `cause` — including the cases where
+    two terms were misapplied on one line (GOLD-023, -024, -032).
+  * the review paths. A line that cannot be priced has NO expected value
+    ("expected": null) and claims no dollars (GOLD-026, -030); a finding about the
+    invoice as a whole is asserted under the ref "INVOICE" (GOLD-027).
+
+A truth entry asserts only the keys it carries: `outcome` always, then any of
+`expected`, `dollar_impact`, `type`, `cause`. tests/test_golden_data.py recomputes
+every linehaul figure in the set with a separate Decimal implementation, so the
+literals are checked rather than taken on trust.
 
 Run:  python evaluate_golden.py     (exit 0 = all golden lines match; nonzero = drift)
 """
@@ -36,13 +48,12 @@ import json
 import sys
 
 from audit_graph import run_one
+from evaluate import share
 import pricing
-
-CENT = 0.01  # dollar tolerance for an exact-value assertion (float vs. hand-rounded)
 
 
 def load_jsonl(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
@@ -85,27 +96,50 @@ def check_invoice(rt, invoice, truth):
                 where = "deferred to review" if ref in deferred else "not flagged at all"
                 fails.append(f"{ref}: expected a CONFIDENT finding but it was {where}")
             else:
-                fails.extend(_check_dollars(ref, confident[ref], want))
+                fails.extend(_check_finding(ref, confident[ref], want))
         elif outcome == "deferred":
             if ref not in deferred:
                 where = "flagged confidently" if ref in confident else "not flagged at all"
                 fails.append(f"{ref}: expected DEFERRAL to review but it was {where}")
             else:
-                fails.extend(_check_dollars(ref, deferred[ref], want))
+                fails.extend(_check_finding(ref, deferred[ref], want))
         else:
             fails.append(f"{ref}: golden_truth has unknown outcome '{outcome}'")
 
     return fails
 
 
-def _check_dollars(ref, finding, want):
+def _money(value):
+    return "no value" if value is None else f"${value:.2f}"
+
+
+def _cents(value):
+    """Dollars as whole cents. Both sides are figures to the cent, so they are
+    compared as cents: a tolerance would let a one-cent drift pass or fail on
+    floating-point noise."""
+    return round(value * 100)
+
+
+def _check_finding(ref, finding, want):
+    """Hold one finding to whatever its truth entry pins: dollars, type, cause."""
     fails = []
-    if "expected" in want and abs(finding["expected"] - want["expected"]) > CENT:
-        fails.append(f"{ref}: engine expected ${finding['expected']:.2f}, "
-                     f"hand-derived truth is ${want['expected']:.2f}")
-    if "dollar_impact" in want and abs(finding["dollar_impact"] - want["dollar_impact"]) > CENT:
+    if "expected" in want:
+        got, exp = finding["expected"], want["expected"]
+        # null is a claim too: "this line has no contract price to state"
+        if (got is None) != (exp is None) or (exp is not None and _cents(got) != _cents(exp)):
+            fails.append(f"{ref}: engine expected {_money(got)}, "
+                         f"hand-derived truth is {_money(exp)}")
+    if "dollar_impact" in want and _cents(finding["dollar_impact"]) != _cents(want["dollar_impact"]):
         fails.append(f"{ref}: engine impact ${finding['dollar_impact']:.2f}, "
                      f"hand-derived truth is ${want['dollar_impact']:.2f}")
+    if "type" in want and finding["type"] != want["type"]:
+        fails.append(f"{ref}: engine reported a {finding['type']}, "
+                     f"hand-labeled truth is {want['type']}")
+    if "cause" in want:
+        # a compound cause names its parts in a fixed order; the parts are the claim
+        got = finding.get("cause") or "none"
+        if set(got.split("+")) != set(want["cause"].split("+")):
+            fails.append(f"{ref}: engine diagnosed {got}, hand-labeled truth is {want['cause']}")
     return fails
 
 
@@ -135,20 +169,20 @@ def main(invoices_path="golden_invoices.jsonl", truth_path="golden_truth.jsonl")
             passed_lines += n_lines
             print(f"  ok    {iid:10s} {truth['summary']}")
 
-    acc = passed_lines / total_lines if total_lines else 0.0
+    acc = share(passed_lines, total_lines)
     print("-" * W)
     print(f"  golden line accuracy   {acc:.3f}  ({passed_lines}/{total_lines} lines)")
     print(f"  invoices               {len(truths)}")
     print("=" * W)
 
     report = {
-        "golden_line_accuracy": round(acc, 3),
+        "golden_line_accuracy": acc,
         "lines_passed": passed_lines,
         "lines_total": total_lines,
         "invoices": len(truths),
         "failures": all_fails,
     }
-    with open("golden_report.json", "w") as f:
+    with open("golden_report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
     if all_fails:
