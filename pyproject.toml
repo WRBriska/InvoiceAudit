@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "invoice-audit"
+version = "0.4.0"
+description = "Audits LTL freight invoices against contract terms: an LLM reads the invoice, deterministic Python does the money."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "langgraph>=1.2,<2.0",
+    "anthropic>=1.0,<2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<10.0",
+    "ruff>=0.8",
+    "mypy>=1.11",
+]
+
+[project.scripts]
+invoice-audit = "invoice_audit.run_audit:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+invoice_audit = ["data/*.json", "data/*.jsonl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, import order, bugbear, and the pyupgrade rules that
+# catch real mistakes. E741 (the name `l`) is off: `l` for a line is house style.
+# B905 (zip without strict=) is off: the zips here pair lists built together.
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E741", "B905"]
+
+[tool.mypy]
+files = ["src"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# The SDKs are typed, but following them means type-checking half of
+# site-packages on every run. The boundary with each is one or two calls.
+[[tool.mypy.overrides]]
+module = ["anthropic", "anthropic.*", "langgraph", "langgraph.*"]
+follow_imports = "skip"

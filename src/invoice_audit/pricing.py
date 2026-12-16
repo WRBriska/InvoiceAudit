@@ -27,6 +27,9 @@ import re
 from collections import namedtuple
 from datetime import date
 from itertools import product
+from typing import Any
+
+from .paths import RATE_TABLE
 
 TOLERANCE = 0.50        # dollars; up to this, treat charged == expected (penny noise)
 CAUSE_TOLERANCE = 0.02  # dollars; how exactly a hypothesis must reproduce the charge
@@ -132,12 +135,16 @@ def validate_rates(rt):
     if not isinstance(rt, dict):
         return ["the rate table is not a JSON object"]
     problems = []
-    tariff = rt.get("tariff") if isinstance(rt.get("tariff"), dict) else {}
+    tariff: dict[str, Any] = {}
+    if isinstance(rt.get("tariff"), dict):
+        tariff = rt["tariff"]
 
     breaks = _entries(tariff.get("weight_breaks"))
     if not breaks:
         problems.append("tariff.weight_breaks is missing or empty")
     spans = []
+    lo: Any
+    hi: Any
     for code, b in breaks.items():
         lo, hi = (b.get("min_lb"), b.get("max_lb")) if isinstance(b, dict) else (None, None)
         if _is_number(lo) and _is_number(hi) and 0 <= lo <= hi:
@@ -151,7 +158,7 @@ def validate_rates(rt):
             problems.append(f"weight breaks {a} and {b} are not contiguous "
                             f"({a} ends at {hi} lb, {b} starts at {lo} lb)")
 
-    minimum = tariff.get("minimum_charge")
+    minimum: Any = tariff.get("minimum_charge")
     if not (_is_number(minimum) and minimum >= 0):
         problems.append("tariff.minimum_charge must be a non-negative number")
 
@@ -201,7 +208,7 @@ def validate_rates(rt):
         problems.append("customers is missing or empty")
     for cid, cust in customers.items():
         cust = cust if isinstance(cust, dict) else {}
-        discount = cust.get("linehaul_discount_pct")
+        discount: Any = cust.get("linehaul_discount_pct")
         if not (_is_number(discount) and 0 <= discount < 1):
             problems.append(f"customer {cid}: linehaul_discount_pct must be a fraction "
                             f"from 0 up to (not including) 1")
@@ -220,13 +227,15 @@ def validate_rates(rt):
         else:
             for code, units in free.items():
                 if code not in catalog:
-                    problems.append(f"customer {cid}: free allowance for {code!r}, which is not in the catalog")
+                    problems.append(f"customer {cid}: free allowance for {code!r}, "
+                                    f"which is not in the catalog")
                 if not (_is_number(units) and units >= 0):
-                    problems.append(f"customer {cid}: free allowance for {code} must be a non-negative number")
+                    problems.append(f"customer {cid}: free allowance for {code} "
+                                    f"must be a non-negative number")
     return problems
 
 
-def load_rates(path="rate_table.json"):
+def load_rates(path=RATE_TABLE):
     with open(path, encoding="utf-8") as f:
         try:
             rt = json.load(f)
@@ -301,7 +310,8 @@ def _linehaul_inputs(rt, inv, line):
     try:
         ship_date = date.fromisoformat(inv.get("ship_date"))
     except (TypeError, ValueError):
-        raise Unverifiable(f"ship date {inv.get('ship_date')!r} is missing or not an ISO date")
+        raise Unverifiable(
+            f"ship date {inv.get('ship_date')!r} is missing or not an ISO date") from None
     week = iso_week_key(ship_date)
     if week not in rt["fuel_surcharge_schedule"]:
         raise Unverifiable(f"no fuel surcharge on file for {week} (ship date {ship_date})")
@@ -375,7 +385,7 @@ def diagnose_linehaul(rt, lane, cls, weight_lb, charged, trace, line=None):
         discounts.append(_Option(0.0, "discount_error", False, f"a 0% discount {disc_note}"))
 
     fuel_note = f"(schedule for {week}: {_pct(fuel)})"
-    other_weeks = {}                    # rate -> first other week carrying it
+    other_weeks: dict[Any, str] = {}                    # rate -> first other week carrying it
     for other_week, pct in rt["fuel_surcharge_schedule"].items():
         if not other_week.startswith("_") and _is_number(pct) and pct != fuel:
             other_weeks.setdefault(pct, other_week)
@@ -608,6 +618,66 @@ def unique_refs(lines):
     return out
 
 
+COMPONENT_TYPES = ("discount", "fuel")   # linehaul terms a carrier may bill on their own line
+_PRINTED_PCT = {"discount": "applied_discount_pct", "fuel": "applied_fuel_pct"}
+
+
+def _signed(line, amount):
+    """A line's amount as it counts toward the bill. A discount line always
+    reduces it, however the carrier (or the extractor) wrote the sign."""
+    return -abs(amount) if line.get("type") == "discount" else amount
+
+
+def linehaul_components(lines, refs):
+    """Carriers usually print the linehaul as several rows: the gross charge, the
+    discount as a negative line, and the fuel surcharge as a line of its own. The
+    contract prices them as ONE thing (rate -> minimum -> discount -> fuel), so
+    they are audited as one: the component amounts are summed into the linehaul
+    line, and a percentage printed on a component is carried over as the carrier's
+    own statement of the term it applied. Summing printed amounts is the only
+    arithmetic done here.
+
+    Returns (composites, absorbed, held), each keyed by line index:
+      composites  linehaul index -> (the line to audit instead, the component refs)
+      absorbed    component lines covered by a composite; they get no verdict of their own
+      held        lines that cannot be judged, with the reason
+
+    A component can only be folded into exactly one readable linehaul line. With
+    none, or with several (a multi-class shipment), nothing says which freight a
+    fuel or discount line belongs to, and a gross linehaul audited on its own
+    would read as an overcharge. Those lines all go to review instead.
+    """
+    def typed(*kinds):
+        return [i for i, line in enumerate(lines)
+                if isinstance(line, dict) and line.get("type") in kinds]
+
+    parts = typed(*COMPONENT_TYPES)
+    if not parts:
+        return {}, set(), {}
+    hauls = typed("linehaul")
+    group = sorted(hauls + parts)
+    names = ", ".join(str(refs[i]) for i in group)
+    if len(hauls) != 1:
+        found = "no linehaul line" if not hauls else f"{len(hauls)} linehaul lines"
+        why = (f"discount/fuel is billed on its own line ({names}) and the invoice has "
+               f"{found} to apply it to")
+        return {}, set(), {i: why for i in group}
+    unread = [str(refs[i]) for i in group
+              if lines[i].get("unread_reason") or not _is_number(lines[i].get("amount"))]
+    if unread:
+        why = (f"the linehaul is billed across lines {names}, and {', '.join(unread)} "
+               f"could not be read")
+        return {}, set(), {i: why for i in group}
+
+    haul = dict(lines[hauls[0]])
+    haul["amount"] = round(sum(round(_signed(lines[i], lines[i]["amount"]), 2) for i in group), 2)
+    for kind, field in _PRINTED_PCT.items():
+        own = [lines[i] for i in parts if lines[i]["type"] == kind]
+        if len(own) == 1 and field in own[0] and field not in haul:
+            haul[field] = own[0][field]
+    return {hauls[0]: (haul, [refs[i] for i in parts])}, set(parts), {}
+
+
 def audit_invoice(rt, inv):
     """
     The deterministic verdict. Consumes a fully-extracted invoice (the LLM has
@@ -628,17 +698,25 @@ def audit_invoice(rt, inv):
     cust = inv.get("customer_id")
     known_customer = (isinstance(cust, str) and not cust.startswith("_")
                       and cust in rt["customers"])
-    seen_acc = {}       # accessorial code -> first line ref, for duplicate detection
-    seen_linehaul = {}  # (class, weight) -> first line ref, likewise
+    seen_acc: dict[str, str] = {}       # accessorial code -> first line ref, for duplicate detection
+    seen_linehaul: dict[tuple, str] = {}  # (class, weight) -> first line ref, likewise
     line_sum, sum_is_complete = 0.0, bool(lines)
+    refs = unique_refs(lines)
+    composites, absorbed, held = linehaul_components(lines, refs)
 
-    for line, ref in zip(lines, unique_refs(lines)):
-        amount = line.get("amount") if isinstance(line, dict) else None
+    for i, (line, ref) in enumerate(zip(lines, refs)):
+        amount: Any = line.get("amount") if isinstance(line, dict) else None
         priced = _is_number(amount)
         if priced:
+            amount = _signed(line, amount)
             line_sum += round(amount, 2)
         else:
             sum_is_complete = False
+        parts = []
+        if i in composites:
+            # the linehaul as the contract prices it: gross, discount and fuel together
+            line, parts = composites[i]
+            amount = line["amount"]
         try:
             if not isinstance(line, dict):
                 raise Unverifiable("it is not a structured line item")
@@ -648,6 +726,10 @@ def audit_invoice(rt, inv):
                 raise Unverifiable(str(line["unread_reason"]))
             if not priced:
                 raise Unverifiable(f"billed amount {amount!r} is missing or unreadable")
+            if i in held:
+                raise Unverifiable(held[i])
+            if i in absorbed:
+                continue                # judged as part of its linehaul line
             charged = round(amount, 2)
             if not known_customer:
                 raise Unverifiable(f"customer {cust!r} has no contract on file")
@@ -660,6 +742,10 @@ def audit_invoice(rt, inv):
         except Unverifiable as why:
             f = _unverifiable(ref, amount if priced else None, str(why))
         if f:
+            if parts:
+                f["components"] = [ref, *parts]
+                f["explanation"] += (f" (Billed across lines {', '.join(f['components'])}; "
+                                     f"audited as their sum, ${amount:.2f}.)")
             findings.append(f)
 
     # Reconcile the printed invoice total against the lines we actually audited.

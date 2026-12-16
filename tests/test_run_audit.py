@@ -3,14 +3,13 @@ failed must never look like an invoice with nothing wrong on it."""
 
 import csv
 import json
-import os
 
 import pytest
 
-import run_audit
+from invoice_audit import run_audit
+from invoice_audit.paths import RATE_TABLE
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RATES = os.path.join(ROOT, "rate_table.json")
+RATES = RATE_TABLE
 
 
 def with_phantom(invoice, invoice_id="T-2"):

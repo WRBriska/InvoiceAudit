@@ -2,16 +2,10 @@
 exercises the deterministic MockClient, exactly as CI does."""
 
 import copy
-import os
-import sys
 
 import pytest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-
-import llm_client  # noqa: E402
-import pricing  # noqa: E402
+from invoice_audit import llm_client, pricing
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +18,7 @@ def offline(monkeypatch):
 
 @pytest.fixture(scope="session")
 def _rates():
-    return pricing.load_rates(os.path.join(ROOT, "rate_table.json"))
+    return pricing.load_rates()
 
 
 @pytest.fixture

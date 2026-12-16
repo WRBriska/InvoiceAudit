@@ -6,10 +6,9 @@ import os
 
 import pytest
 
-import evaluate
-import generate_invoices as gen
-import pricing
-from audit_graph import run_one
+from invoice_audit import evaluate, pricing
+from invoice_audit import generate_invoices as gen
+from invoice_audit.audit_graph import run_one
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

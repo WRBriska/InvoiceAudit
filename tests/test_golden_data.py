@@ -15,13 +15,14 @@ import json
 import os
 import shutil
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
 
-import evaluate_golden
+from invoice_audit import evaluate_golden
+from invoice_audit.paths import DATA_DIR
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = DATA_DIR
 
 
 def _read(name, **kwargs):

@@ -8,7 +8,7 @@ import shutil
 
 import pytest
 
-import fault_injection as fi
+from invoice_audit import fault_injection as fi
 
 IDS = [f"{fault.family}: {fault.name}" for fault in fi.FAULTS]
 
@@ -63,8 +63,11 @@ def test_the_scratch_copy_has_the_code_and_data_but_not_this_test():
     work = fi.make_copy()
     try:
         assert os.path.abspath(work) != os.path.abspath(fi.ROOT)
-        for needed in ("pricing.py", "generate_invoices.py", "rate_table.json",
-                       "golden_invoices.jsonl", "golden_truth.jsonl",
+        pkg = fi.PACKAGE
+        for needed in (os.path.join(pkg, "pricing.py"), os.path.join(pkg, "generate_invoices.py"),
+                       os.path.join(pkg, "data", "rate_table.json"),
+                       os.path.join(pkg, "data", "golden_invoices.jsonl"),
+                       os.path.join(pkg, "data", "golden_truth.jsonl"), "pyproject.toml",
                        os.path.join("tests", "test_pricing.py"),
                        os.path.join("tests", "conftest.py")):
             assert os.path.exists(os.path.join(work, needed)), needed

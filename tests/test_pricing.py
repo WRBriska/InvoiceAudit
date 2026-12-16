@@ -5,7 +5,7 @@ from datetime import date
 
 import pytest
 
-import pricing
+from invoice_audit import pricing
 
 
 def acc(ref, code, amount, units=1):

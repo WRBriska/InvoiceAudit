@@ -41,15 +41,16 @@ A truth entry asserts only the keys it carries: `outcome` always, then any of
 every linehaul figure in the set with a separate Decimal implementation, so the
 literals are checked rather than taken on trust.
 
-Run:  python evaluate_golden.py     (exit 0 = all golden lines match; nonzero = drift)
+Run:  python -m invoice_audit.evaluate_golden     (exit 0 = all golden lines match; nonzero = drift)
 """
 
 import json
 import sys
 
-from audit_graph import run_one
-from evaluate import share
-import pricing
+from . import pricing
+from .audit_graph import run_one
+from .evaluate import share
+from .paths import GOLDEN_INVOICES, GOLDEN_TRUTH
 
 
 def load_jsonl(path):
@@ -143,13 +144,13 @@ def _check_finding(ref, finding, want):
     return fails
 
 
-def main(invoices_path="golden_invoices.jsonl", truth_path="golden_truth.jsonl"):
+def main(invoices_path=GOLDEN_INVOICES, truth_path=GOLDEN_TRUTH):
     rt = pricing.load_rates()
     invoices = {inv["invoice_id"]: inv for inv in load_jsonl(invoices_path)}
     truths = load_jsonl(truth_path)
 
     total_lines = passed_lines = 0
-    all_fails = []
+    all_fails: list[str] = []
     W = 64
     print("=" * W)
     print("GOLDEN SET — INDEPENDENT ORACLE (hand-derived ground truth)")

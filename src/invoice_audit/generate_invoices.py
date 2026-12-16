@@ -21,7 +21,9 @@ import json
 import random
 from datetime import date, timedelta
 
-RATE_TABLE_PATH = "rate_table.json"
+from .paths import RATE_TABLE
+
+RATE_TABLE_PATH = RATE_TABLE
 
 
 # --------------------------------------------------------------------------- #
@@ -234,7 +236,8 @@ def inject_weight_break_error(rt, inv, key, ctx, rng):
     expected = inv["lines"][0]["amount"]
     inv["lines"][0]["amount"] = charged
     return _disc("L1", "weight_break_error", charged, expected,
-                 f"Rated at break {wrong_break}; stated weight {s['weight_lb']}lb belongs in {correct_break}.")
+                 f"Rated at break {wrong_break}; stated weight {s['weight_lb']}lb "
+                 f"belongs in {correct_break}.")
 
 
 def inject_fuel_error(rt, inv, key, ctx, rng):
@@ -247,7 +250,8 @@ def inject_fuel_error(rt, inv, key, ctx, rng):
     inv["lines"][0]["amount"] = charged
     inv["lines"][0]["applied_fuel_pct"] = wrong_pct
     return _disc("L1", "fuel_surcharge_error", charged, expected,
-                 f"Fuel applied at {wrong_pct:.1%}; schedule for {iso_week_key(ctx['_ship_date_obj'])} is {lh['fuel_pct']:.1%}.")
+                 f"Fuel applied at {wrong_pct:.1%}; schedule for "
+                 f"{iso_week_key(ctx['_ship_date_obj'])} is {lh['fuel_pct']:.1%}.")
 
 
 def inject_unauthorized_accessorial(rt, inv, key, ctx, rng):
@@ -272,7 +276,7 @@ def inject_duplicate_charge(rt, inv, key, ctx, rng):
         return None
     orig = acc[0]
     ref = f"A{len(acc)+1}"
-    dup = dict(orig); dup["ref"] = ref
+    dup = dict(orig, ref=ref)
     inv["lines"].append(dup)
     return _disc(ref, "duplicate_charge", orig["amount"], 0.0,
                  f"{orig['code']} billed twice on one invoice.")
@@ -510,7 +514,7 @@ if __name__ == "__main__":
     n_decoy = sum(1 for k in keys if k["decoys"])
     n_multi = sum(1 for k in keys
                   if len(k["discrepancies"]) > 1 or any("+" in d["type"] for d in k["discrepancies"]))
-    by_type = {}
+    by_type: dict[str, int] = {}
     for k in keys:
         for d in k["discrepancies"]:
             by_type[d["type"]] = by_type.get(d["type"], 0) + 1

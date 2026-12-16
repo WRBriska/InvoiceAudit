@@ -1,8 +1,14 @@
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
+.env
 # generated artifacts (reproducible via `make all` / `make extract-eval`)
 synthetic_invoices.jsonl
 answer_keys.jsonl

@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-import evaluate_extraction
-from llm_client import MockClient
+from invoice_audit import evaluate_extraction
+from invoice_audit.llm_client import MockClient
 
 # 2 linehaul lines + 3 accessorial lines
 INVOICES = [
@@ -96,12 +96,13 @@ def test_one_misread_field_is_charged_to_that_field_and_to_the_whole_line(score)
                                    "stated_weight_lb": 0.0, "type": 1.0, "units": 1.0}
 
 
-def test_an_amount_one_cent_out_is_wrong(score):
-    # the amount is copied, never recomputed: there is no "close enough"
+def test_an_amount_one_cent_out_is_not_a_reading_at_all(score):
+    # the amount is copied, never recomputed: there is no "close enough". A figure
+    # that is not printed on the row is thrown out by the extractor before it can
+    # be scored, so the line counts as unread, not as read wrongly.
     r = score(MisreadsAmount())
-    assert r["line_recall"] == 1.0 and r["line_full_accuracy"] == 0.0
-    assert r["field_accuracy"]["amount"] == 0.0
-    assert r["field_accuracy"]["type"] == 1.0
+    assert r["line_recall"] == 0.0 and r["line_full_accuracy"] == 0.0
+    assert set(r["field_accuracy"].values()) == {0.0}
 
 
 def test_unrecovered_lines_count_against_every_field_they_carry(score):
@@ -132,8 +133,8 @@ def test_one_misread_line_in_two_thousand_is_not_a_perfect_score(tmp_path, monke
     path.write_text(json.dumps(invoice) + "\n", encoding="utf-8")
     monkeypatch.setattr(evaluate_extraction, "get_client", lambda: MisreadsOneAmount())
     r = evaluate_extraction.evaluate_extraction(str(path))
-    assert (r["lines"], r["line_recall"], r["line_full_accuracy"]) == (2001, 1.0, 0.999)
-    assert r["field_accuracy"] == {"amount": 0.999, "type": 1.0, "units": 1.0}
+    assert (r["lines"], r["line_recall"], r["line_full_accuracy"]) == (2001, 0.999, 0.999)
+    assert r["field_accuracy"] == {"amount": 0.999, "type": 0.999, "units": 0.999}
 
 
 def test_an_accessorial_with_no_unit_count_is_one_unit(tmp_path, monkeypatch):
