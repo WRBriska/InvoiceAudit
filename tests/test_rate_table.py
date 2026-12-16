@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-import pricing
+from invoice_audit import pricing
 
 
 def test_the_shipped_table_is_valid(rt):

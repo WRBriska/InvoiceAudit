@@ -78,7 +78,7 @@ def evaluate(keys_path="answer_keys.jsonl", audits_path="audits.jsonl"):
     tp = fp = fn = deferred = 0
     decoy_fp = diagnosed = 0
     misdiagnoses = []
-    per_type = defaultdict(lambda: {"planted": 0, "caught": 0, "diagnosed": 0,
+    per_type: dict[str, dict[str, int]] = defaultdict(lambda: {"planted": 0, "caught": 0, "diagnosed": 0,
                                     "deferred": 0, "missed": 0})
     over_planted = over_recovered = over_deferred = false_claims = 0.0
     under = {"planted": 0, "reported": 0, "dollars": 0.0}

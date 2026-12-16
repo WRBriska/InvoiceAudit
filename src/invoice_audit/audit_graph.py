@@ -2,8 +2,10 @@
 audit_graph.py — the LangGraph pipeline.
 
 Nodes (LLM boundary marked):
-  extract   [LLM*] structured invoice -> working lines      (*passthrough for JSON input)
-  classify  [LLM ] normalize each line description -> code + confidence
+  extract   [LLM*] text invoice -> working lines, read AND classified in one call
+                   (*passthrough for JSON input)
+  classify  [LLM*] name any accessorial line that still has no catalog code
+                   (*no call when every line already carries one)
   audit     [det ] deterministic pricing & rule checks  (pricing.audit_invoice)
   triage    [det ] downgrade/divert low-confidence findings to human review
   report    [LLM ] human-readable summary
@@ -14,43 +16,51 @@ the value is in WHICH node owns money (only `audit`, and it never calls the LLM)
 
 import copy
 from functools import lru_cache
-from typing import TypedDict, List, Dict, Any
-from langgraph.graph import StateGraph, START, END
+from typing import Any, TypedDict
 
-import pricing
-from llm_client import get_client, UNCLASSIFIED
+from langgraph.graph import END, START, StateGraph
+
+from . import pricing
+from .llm_client import UNCLASSIFIED, get_client
 
 CONFIDENCE_FLOOR = 0.6  # below this, a line's classification is not trusted
 
 
 class AuditState(TypedDict):
-    rt: Dict[str, Any]
-    invoice: Dict[str, Any]
-    classified: Dict[str, float]     # line_ref -> classification confidence
-    audit: Dict[str, Any]
-    review_queue: List[Dict[str, Any]]
+    rt: dict[str, Any]
+    invoice: dict[str, Any]
+    classified: dict[str, float]     # line_ref -> classification confidence
+    audit: dict[str, Any]
+    review_queue: list[dict[str, Any]]
     summary: str
+
+
+def catalog_of(rt):
+    """The contracted accessorials as {code: description}: what a client may
+    classify a charge as, and what each code means."""
+    return {code: (acc.get("description") if isinstance(acc, dict) else None)
+            for code, acc in sorted(rt["accessorials"].items()) if not code.startswith("_")}
 
 
 def node_extract(state: AuditState) -> AuditState:
     # If the invoice arrives as messy text (a carrier PDF/text front-end), the LLM
-    # parses its line items into structured fields here. If it's already structured
-    # (the synthetic eval path), extraction is a passthrough — the audit numbers are
-    # identical either way, by design. An invoice with neither is left as it is:
-    # the engine reports that it has nothing to audit.
+    # parses its line items into structured fields here, in one call. If it's
+    # already structured (the synthetic eval path), extraction is a passthrough —
+    # the audit numbers are identical either way, by design. An invoice with
+    # neither is left as it is: the engine reports that it has nothing to audit.
     inv = state["invoice"]
     if not isinstance(inv.get("lines"), list) and isinstance(inv.get("raw_text"), str):
-        from extract import extract_lines_from_text
-        inv["lines"] = extract_lines_from_text(inv["raw_text"])
+        from .extract import extract_lines_from_text
+        inv["lines"] = extract_lines_from_text(inv["raw_text"], catalog=catalog_of(state["rt"]))
     return state
 
 
 def node_classify(state: AuditState) -> AuditState:
-    llm = get_client()
     inv = state["invoice"]
     lines = inv["lines"] if isinstance(inv.get("lines"), list) else []
+    catalog = catalog_of(state["rt"])
     conf = {}
-    catalog = sorted(c for c in state["rt"]["accessorials"] if not c.startswith("_"))
+    unnamed = []                        # (line, ref, description, carrier code)
     for line, ref in zip(lines, pricing.unique_refs(lines)):
         if not isinstance(line, dict):
             continue                    # not a line item at all; the engine reports it
@@ -60,6 +70,11 @@ def node_classify(state: AuditState) -> AuditState:
         code, desc = line.get("code"), line.get("description")
         if code is not None and not isinstance(code, str):
             continue                    # malformed code; the engine reports it
+        if "code_confidence" in line and (code in catalog or code == "MISC"):
+            # The extractor classified this charge in the same call that read it.
+            # Its reading is trusted exactly as far as its stated confidence goes.
+            conf[ref] = _confidence(line["code_confidence"])
+            continue
         # A line that already carries a catalog code needs no language model. This
         # is what makes "the audit numbers don't depend on the LLM" literally true
         # for structured input: the model is never asked, so it can't disagree.
@@ -69,7 +84,16 @@ def node_classify(state: AuditState) -> AuditState:
         desc = None if desc is None or isinstance(desc, (dict, list)) else str(desc).strip()
         if not code and not desc:
             continue                    # nothing to read; the engine reports it
-        new_code, c = llm.normalize_line(desc or None, code or None, catalog)
+        unnamed.append((line, ref, desc or None, code or None))
+
+    # Every line still to be named goes to the model together: one call per
+    # invoice, however many lines it has (and none at all if there are none).
+    answers = get_client().classify_lines(
+        [(desc, code) for _, _, desc, code in unnamed], list(catalog)) if unnamed else []
+    if not isinstance(answers, list) or len(answers) != len(unnamed):
+        answers = [(UNCLASSIFIED, 0.0)] * len(unnamed)      # an answer we cannot line up
+    for (line, ref, _, _), answer in zip(unnamed, answers):
+        new_code, c = answer if isinstance(answer, tuple) and len(answer) == 2 else (None, 0.0)
         if not isinstance(new_code, str) or new_code == UNCLASSIFIED:
             # Classification FAILED (API error / unusable reply). Nobody has read
             # this line, so it is not judged at all — least of all as a "phantom".
@@ -124,7 +148,7 @@ def node_triage(state: AuditState) -> AuditState:
         if not isinstance(line, dict):
             continue
         ref = line.get("ref")
-        c = conf.get(ref, 1.0)
+        c = conf.get(str(ref), 1.0)
         if c < CONFIDENCE_FLOOR and ref not in flagged:
             review.append({
                 "line_ref": ref, "type": "unconfirmed_classification",
@@ -184,9 +208,9 @@ def build_graph():
     return g.compile()
 
 
-def run_one(rt, invoice):
-    """Audit one invoice end to end. The single entry point every caller uses
-    (batch runner, golden oracle, demo, tests), so they can't drift apart."""
+def run_graph(rt, invoice):
+    """Run the pipeline and return (the invoice as audited, the final state).
+    For callers that need to see how each line was read (the eval harness)."""
     if not isinstance(invoice, dict):
         raise TypeError("an invoice must be a JSON object")
     # The pipeline annotates lines as it goes (refs, normalized codes). It works
@@ -194,6 +218,11 @@ def run_one(rt, invoice):
     invoice = copy.deepcopy(invoice)
     out = build_graph().invoke({"rt": rt, "invoice": invoice, "classified": {},
                                 "audit": {}, "review_queue": [], "summary": ""})
+    return invoice, out
+
+
+def as_record(invoice, out):
+    """The audit record for one invoice, from the pipeline's final state."""
     review = out["review_queue"]
     return {
         "invoice_id": invoice.get("invoice_id"),
@@ -205,3 +234,9 @@ def run_one(rt, invoice):
                                   if f["dollar_impact"] > 0), 2),
         "summary": out["summary"],
     }
+
+
+def run_one(rt, invoice):
+    """Audit one invoice end to end. The single entry point every caller uses
+    (batch runner, golden oracle, demo, tests), so they can't drift apart."""
+    return as_record(*run_graph(rt, invoice))

@@ -16,10 +16,16 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: pyproject.toml
 
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+      - name: Install the package and dev tools
+        run: pip install -e ".[dev]"
+
+      - name: Lint (ruff)
+        run: make lint
+
+      - name: Type-check (mypy)
+        run: make typecheck
 
       - name: Unit tests
         # Engine rules, triage, extraction parsing, and LLM-failure handling.
@@ -33,7 +39,7 @@ jobs:
         # and exits nonzero on any drift.
         run: make all
 
-      - name: Measure extraction-front-end recall
+      - name: Score the text front-end (regex baseline, every variant)
         run: make extract-eval
 
       - name: Enforce quality gate

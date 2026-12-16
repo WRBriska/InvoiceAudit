@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-import check_gate
+from invoice_audit import check_gate
 
 GOOD_EVAL = {"confident_precision": 1.0, "confident_recall": 1.0,
              "false_positives_on_decoys": 0, "diagnosis_accuracy": 1.0}

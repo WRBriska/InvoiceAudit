@@ -5,16 +5,20 @@ import copy
 
 import pytest
 
-import llm_client
-from audit_graph import run_one
-from extract import (_to_number, build_invoice_from_text, extract_lines_from_text,
-                     render_invoice_to_text)
-from llm_client import MockClient, UNCLASSIFIED
+from invoice_audit import llm_client
+from invoice_audit.audit_graph import run_one
+from invoice_audit.extract import (
+    _to_number,
+    build_invoice_from_text,
+    extract_lines_from_text,
+    render_invoice_to_text,
+)
+from invoice_audit.llm_client import UNCLASSIFIED, MockClient
 
 
 def use_client(monkeypatch, client):
-    monkeypatch.setattr("audit_graph.get_client", lambda: client)
-    monkeypatch.setattr("extract.get_client", lambda: client)
+    monkeypatch.setattr("invoice_audit.audit_graph.get_client", lambda: client)
+    monkeypatch.setattr("invoice_audit.extract.get_client", lambda: client)
 
 
 def detention(ref, amount=42.50, units=1):
@@ -491,26 +495,95 @@ def test_row_the_model_cannot_read_still_reaches_review(rt, invoice, monkeypatch
 
 # Rows a carrier prints that are not "REF  description  $amount".
 EXTRA_ROWS = TEXT + """
-    Fuel adj ........ $12.00
-TOTAL DUE ........ $355.07
+    Residential delivery ........ $48.00
+TOTAL DUE ........ $391.07
 Remit within 30 days"""
 
 
-def test_printed_charge_without_a_line_ref_is_kept_for_review(rt, invoice):
+def test_printed_charge_without_a_line_ref_is_read_and_named_by_its_row(rt, invoice):
     lines = extract_lines_from_text(EXTRA_ROWS)
-    # the header, the total and the footer are not charges; the fuel row is
+    # the header, the total and the footer are not charges; the unreferenced row is
     assert [l["ref"] for l in lines] == ["L1", "A1", "A2", "ROW5"]
-    assert lines[3]["amount"] == 12.00 and lines[3]["extraction_failed"] is True
+    assert [l["row"] for l in lines] == [2, 3, 4, 5]
+    assert lines[3]["type"] == "accessorial" and lines[3]["amount"] == 48.00
 
-    # 223.07 + 85.00 + 35.00 + 12.00 = 355.07: with the stray row's amount
-    # carried, the printed total reconciles and only the row itself is held.
-    out = run_one(rt, text_invoice(invoice, text=EXTRA_ROWS, invoice_total=355.07))
+    # 223.07 + 85.00 + 35.00 + 48.00 = 391.07: the total reconciles, and the row
+    # is audited like any other (this destination is not residential)
+    out = run_one(rt, text_invoice(invoice, text=EXTRA_ROWS, invoice_total=391.07))
+    assert [(f["line_ref"], f["type"]) for f in out["findings"]] == \
+        [("A2", "phantom_accessorial"), ("ROW5", "unauthorized_accessorial")]
+    assert out["review_queue"] == []
+
+
+class ReadsOnlyReferencedRows(MockClient):
+    """A reader that returns nothing for a row with no line reference."""
+    def extract_line(self, raw_text):
+        out = super().extract_line(raw_text)
+        return out if "ref" in out else {}
+
+
+def test_unreferenced_row_the_reader_skips_is_kept_for_review(rt, invoice, monkeypatch):
+    use_client(monkeypatch, ReadsOnlyReferencedRows())
+    lines = extract_lines_from_text(EXTRA_ROWS)
+    assert [l["ref"] for l in lines] == ["L1", "A1", "A2", "ROW5"]      # nothing vanished
+    assert lines[3]["amount"] == 48.00 and lines[3]["extraction_failed"] is True
+
+    # with the stray row's amount carried, the printed total reconciles and only
+    # the row itself is held
+    out = run_one(rt, text_invoice(invoice, text=EXTRA_ROWS, invoice_total=391.07))
     review = {f["line_ref"]: f for f in out["review_queue"]}
     assert set(review) == {"ROW5"}
     assert review["ROW5"]["type"] == "unverifiable_line"
-    assert review["ROW5"]["charged"] == 12.00 and "Fuel adj" in review["ROW5"]["explanation"]
-    # never asserted: a row we could not even identify is no basis for a claim
+    assert review["ROW5"]["charged"] == 48.00
+    assert "Residential delivery" in review["ROW5"]["explanation"]
+    # never asserted: a row nobody read is no basis for a claim
     assert [(f["line_ref"], f["type"]) for f in out["findings"]] == [("A2", "phantom_accessorial")]
+
+
+class InventsAnAmount(MockClient):
+    """A reader that "corrects" what the carrier printed."""
+    def extract_line(self, raw_text):
+        out = super().extract_line(raw_text)
+        if "Detention" in raw_text:
+            out["amount"] = 58.00
+        return out
+
+
+def test_amount_that_is_not_printed_on_the_row_is_discarded(rt, invoice, monkeypatch):
+    # the reader copies an amount; it never supplies one. 58.00 appears nowhere
+    # on the detention row, so the reading is thrown out and the row is held
+    # with the amount that IS printed on it.
+    use_client(monkeypatch, InventsAnAmount())
+    a1 = extract_lines_from_text(TEXT)[1]
+    assert a1["extraction_failed"] is True and a1["amount"] == 85.00
+    assert "58.00" in a1["unread_reason"] and "not printed on this row" in a1["unread_reason"]
+    out = run_one(rt, text_invoice(invoice, invoice_total=343.07))
+    assert [(f["line_ref"], f["type"]) for f in out["review_queue"]] == [("A1", "unverifiable_line")]
+
+
+class ReadsATotalAsACharge(MockClient):
+    pass            # the regex mock already returns an amount for "TOTAL DUE ... $391.07"
+
+
+def test_a_total_row_is_never_a_charge_whoever_says_so():
+    lines = extract_lines_from_text(EXTRA_ROWS, client=ReadsATotalAsACharge())
+    assert 391.07 not in [l.get("amount") for l in lines]
+    # ...including one a scan has damaged
+    damaged = EXTRA_ROWS.replace("TOTAL DUE", "T0TALDUE")
+    assert [l["ref"] for l in extract_lines_from_text(damaged, client=MockClient())] == \
+        ["L1", "A1", "A2", "ROW5"]
+
+
+def test_amount_is_read_through_ocr_lookalikes_and_credit_notation():
+    from invoice_audit.extract import _money_end, _printed_amounts
+    assert _money_end("LINEHAUL cls 85 ... $61O.45") == 610.45      # O for 0
+    assert _money_end("Detention ... $8S.OO") == 85.00              # S for 5, O for 0
+    assert _money_end("Discount 62% ... $378.48-") == 378.48
+    assert _money_end("Discount 62% ... ($378.48)") == 378.48
+    assert _money_end("Discount 62% ... 378.48 CR") == 378.48
+    assert _money_end("ship 2026-05-04") is None
+    assert _money_end("see memo INFO.SO") is None                   # letters only: a word
+    assert _printed_amounts("Detention x2 @ 42.50 ..... $85.00") == {42.50, 85.00}
 
 
 def test_which_printed_rows_count_as_charges():
@@ -527,7 +600,7 @@ def test_which_printed_rows_count_as_charges():
     assert lines[0]["amount"] == 85.00 and lines[0]["units"] == 2
     assert "unread_reason" not in lines[0]
     assert "amount" not in lines[1] and "Liftgate service" in lines[1]["unread_reason"]
-    assert lines[2]["amount"] == 12.00 and "Fuel adj" in lines[2]["unread_reason"]
+    assert (lines[2]["type"], lines[2]["amount"]) == ("fuel", 12.00)
 
 
 class SubCentAmount(MockClient):
@@ -685,7 +758,8 @@ def test_mock_reads_the_line_ref_whatever_its_case():
 
 def test_mock_classifier_on_its_own():
     mock = MockClient()
-    assert mock.normalize_line("anything", "LIFTGATE") == ("LIFTGATE", 0.99)   # a catalog code is taken as read
+    # a catalog code is taken as read
+    assert mock.normalize_line("anything", "LIFTGATE") == ("LIFTGATE", 0.99)
     # ...from the catalog it is handed, not from its built-in list
     assert mock.normalize_line("anything", "FUEL_ADJ", ["FUEL_ADJ"]) == ("FUEL_ADJ", 0.99)
     assert mock.normalize_line("anything", "LIFTGATE", ["FUEL_ADJ"]) == ("LIFTGATE", 0.9)

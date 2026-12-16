@@ -1,10 +1,10 @@
 """
 run_audit.py — audit every invoice through the LangGraph pipeline.
 
-    python run_audit.py                                   # the synthetic eval set
-    python run_audit.py --invoices mine.jsonl --out mine_audits.jsonl
-    python run_audit.py --csv findings.csv                # + a flat claims worksheet
-    python run_audit.py --strict                          # exit 1 if any record failed
+    python -m invoice_audit.run_audit                                   # the synthetic eval set
+    python -m invoice_audit.run_audit --invoices mine.jsonl --out mine_audits.jsonl
+    python -m invoice_audit.run_audit --csv findings.csv                # + a flat claims worksheet
+    python -m invoice_audit.run_audit --strict                          # exit 1 if any record failed
 
 Writes one audit record per invoice (JSONL), prints a batch summary, and can also
 export every finding as one CSV row, which is the shape a dispute desk actually
@@ -22,8 +22,9 @@ import json
 import sys
 from collections import defaultdict
 
-import pricing
-from audit_graph import run_one
+from . import pricing
+from .audit_graph import run_one
+from .paths import RATE_TABLE
 
 CSV_FIELDS = ["invoice_id", "customer_id", "line_ref", "status", "type", "cause",
               "charged", "expected", "dollar_impact", "explanation"]
@@ -73,7 +74,7 @@ def audit_record(rt, text, lineno=0):
         return _error_record(lineno, inv, f"an unexpected {type(e).__name__} was raised ({e})")
 
 
-def audit_file(invoices_path, out_path, rates_path="rate_table.json"):
+def audit_file(invoices_path, out_path, rates_path=RATE_TABLE):
     """Audit every invoice in a JSONL file. Returns the list of audit records."""
     rt = pricing.load_rates(rates_path)
     records = []
@@ -90,9 +91,9 @@ def audit_file(invoices_path, out_path, rates_path="rate_table.json"):
 
 def summarize(records):
     """Roll the batch up: what was claimed, what was held back, and why."""
-    by_type = defaultdict(lambda: {"count": 0, "dollars": 0.0})
-    by_customer = defaultdict(float)
-    review_by_type = defaultdict(int)
+    by_type: dict[str, dict[str, float]] = defaultdict(lambda: {"count": 0, "dollars": 0.0})
+    by_customer: dict[object, float] = defaultdict(float)
+    review_by_type: dict[str, int] = defaultdict(int)
     for rec in records:
         for f in rec["findings"]:
             if f["dollar_impact"] <= 0:
@@ -184,7 +185,8 @@ def main(argv=None):
     ap.add_argument("--invoices", default="synthetic_invoices.jsonl",
                     help="input invoices, one JSON object per line")
     ap.add_argument("--out", default="audits.jsonl", help="audit records (JSONL)")
-    ap.add_argument("--rates", default="rate_table.json", help="contract & tariff table")
+    ap.add_argument("--rates", default=RATE_TABLE,
+                    help="contract & tariff table (default: the one shipped with the package)")
     ap.add_argument("--csv", metavar="PATH",
                     help="also export every finding as a flat CSV worksheet")
     ap.add_argument("--quiet", action="store_true", help="skip the printed summary")

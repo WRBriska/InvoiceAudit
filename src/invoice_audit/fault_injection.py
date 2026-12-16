@@ -20,10 +20,10 @@ The faults come in two families:
            claim that 1.000 on the scorecard means "self-consistent" while 1.000
            on the golden set means "correct".
 
-    python fault_injection.py                    # every fault (several minutes)
-    python fault_injection.py --family shared    # only the shared-formula faults
-    python fault_injection.py --only waiver      # faults whose name contains "waiver"
-    python fault_injection.py --list             # name the faults and exit
+    python -m invoice_audit.fault_injection                    # every fault (several minutes)
+    python -m invoice_audit.fault_injection --family shared    # only the shared-formula faults
+    python -m invoice_audit.fault_injection --only waiver      # faults whose name contains "waiver"
+    python -m invoice_audit.fault_injection --list             # name the faults and exit
 
 Exits nonzero if a fault no longer applies to the source (the list has gone
 stale; tests/test_fault_injection.py catches that on every test run), if a fault
@@ -47,9 +47,11 @@ import sys
 import tempfile
 from collections import namedtuple
 
-import check_gate
+from . import check_gate
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.abspath(__file__))      # the package: what gets mutated
+REPO = os.path.dirname(os.path.dirname(ROOT))            # the checkout: tests/ live here
+PACKAGE = os.path.join("src", "invoice_audit")           # the package, inside a copy
 DATA = ("rate_table.json", "golden_invoices.jsonl", "golden_truth.jsonl")
 OWN_TEST = "test_fault_injection.py"
 NETS = ("tests", "golden", "scorecard")
@@ -163,7 +165,20 @@ FAULTS = [
     single("lines sharing a ref not told apart", P,
            "        while ref in seen:", "        while False:"),
 
+    # ---- fuel and discount billed as their own lines ---------------------------
+    single("a fuel line audited apart from its linehaul", P,
+           "composites, absorbed, held = linehaul_components(lines, refs)",
+           "composites, absorbed, held = {}, set(), {}"),
+    single("a fuel line folded into one of several linehauls", P,
+           "    if len(hauls) != 1:", "    if not hauls:"),
+    single("a discount line added to the bill", P,
+           'return -abs(amount) if line.get("type") == "discount" else amount', "return amount"),
+    single("the percentage printed on a fuel line dropped", P,
+           "            haul[field] = own[0][field]", "            pass"),
+
     # ---- the graph ------------------------------------------------------------
+    single("the extractor's confidence in its own code ignored", GRAPH,
+           'conf[ref] = _confidence(line["code_confidence"])', "conf[ref] = 1.0"),
     single("low-confidence classification not diverted to review", GRAPH,
            'low_classify = conf.get(f["line_ref"], 1.0) < CONFIDENCE_FLOOR',
            "low_classify = False"),
@@ -184,7 +199,15 @@ FAULTS = [
 
     # ---- extraction -----------------------------------------------------------
     single("printed row without a line ref dropped", EXTRACT,
-           "elif money and not _TOTAL_ROW.match(raw):", "elif False:"),
+           'if money is not None or (has_ref and "|" not in raw):',
+           'if has_ref and (money is not None or "|" not in raw):'),
+    single("an amount that is not printed on the row accepted", EXTRACT,
+           "    if not _copied(amount, raw):", "    if False:"),
+    single("a total row read as a charge", EXTRACT,
+           "        if _is_total_row(raw):\n            continue", "        if False:\n            continue"),
+    single("the reader's line ref trusted over the printed one", EXTRACT,
+           'line = {"ref": printed_ref.group(1).upper() if printed_ref else f"ROW{n}", "row": n}',
+           'line = {"ref": fields.get("ref") or f"ROW{n}", "row": n}'),
     single("non-finite numbers from the model accepted", EXTRACT,
            "return n if math.isfinite(n) else None", "return n"),
 
@@ -286,7 +309,7 @@ def mutate(fault):
     """The fault applied to the real source, as {file: mutated text}. Nothing is
     written. Raises StaleFault if a pattern doesn't occur exactly as often as the
     fault expects — the code has moved on and the fault must be rewritten."""
-    texts = {}
+    texts: dict[str, str] = {}
     for file, old, new, count in fault.edits:
         text = texts[file] if file in texts else source(file)
         found = text.count(old)
@@ -299,29 +322,39 @@ def mutate(fault):
 
 def make_copy():
     """The code, tests and hand-written data in a fresh temporary directory."""
+    if not os.path.isdir(os.path.join(REPO, "tests")):
+        raise RuntimeError("fault injection needs a source checkout (tests/ not found); "
+                           "it cannot run from an installed package")
     work = tempfile.mkdtemp(prefix="invoice-audit-faults-")
     os.makedirs(os.path.join(work, "tests"))
+    os.makedirs(os.path.join(work, PACKAGE, "data"))
+    shutil.copy(os.path.join(REPO, "pyproject.toml"), os.path.join(work, "pyproject.toml"))
     for name in sorted(os.listdir(ROOT)):
-        if name.endswith(".py") or name in DATA:
-            shutil.copy(os.path.join(ROOT, name), os.path.join(work, name))
-    for name in sorted(os.listdir(os.path.join(ROOT, "tests"))):
+        if name.endswith(".py"):
+            shutil.copy(os.path.join(ROOT, name), os.path.join(work, PACKAGE, name))
+    for name in DATA:
+        shutil.copy(os.path.join(ROOT, "data", name), os.path.join(work, PACKAGE, "data", name))
+    for name in sorted(os.listdir(os.path.join(REPO, "tests"))):
         # This script's own test asserts that every fault still applies to the
         # source. In a copy that HAS a fault applied it would fail for that reason
         # alone, and every fault would look caught.
         if name.endswith(".py") and name != OWN_TEST:
-            shutil.copy(os.path.join(ROOT, "tests", name), os.path.join(work, "tests", name))
+            shutil.copy(os.path.join(REPO, "tests", name), os.path.join(work, "tests", name))
     return work
 
 
 def _write(work, file, text):
-    with open(os.path.join(work, file), "w", encoding="utf-8", newline="\n") as f:
+    with open(os.path.join(work, PACKAGE, file), "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
 
 def ask_nets(work):
     """Does each net notice something wrong with the copy in `work`?
     Returns ({net: caught?}, the first failing unit test or '')."""
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    # PYTHONPATH puts the copy's package ahead of any installed one: every net
+    # must be judging the mutated code, not the working tree's.
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
+               PYTHONPATH=os.path.join(work, "src"))
     env.pop("ANTHROPIC_API_KEY", None)      # offline: the mock client, no model calls
 
     def start(*args):
@@ -340,13 +373,15 @@ def ask_nets(work):
 
     # The unit tests and the oracle only read; they run alongside the pipeline.
     tests = start("-m", "pytest", "-q", "-x", "--tb=no", "-p", "no:cacheprovider")
-    golden = start("evaluate_golden.py")
+    golden = start("-m", "invoice_audit.evaluate_golden")
 
     report_path = os.path.join(work, "eval_report.json")
     if os.path.exists(report_path):
         os.remove(report_path)              # never score a previous fault's report
     card_ok = all(finish(start(*step))[0] == 0 for step in (
-        ("generate_invoices.py",), ("run_audit.py", "--strict", "--quiet"), ("evaluate.py",)))
+        ("-m", "invoice_audit.generate_invoices"),
+        ("-m", "invoice_audit.run_audit", "--strict", "--quiet"),
+        ("-m", "invoice_audit.evaluate")))
     if card_ok:
         with open(report_path, encoding="utf-8") as f:
             report = json.load(f)

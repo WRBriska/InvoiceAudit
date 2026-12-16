@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-import evaluate
+from invoice_audit import evaluate
 
 
 def planted(ref, etype, impact):
